@@ -1,0 +1,47 @@
+# Changelog
+
+[Русский](#русский)
+
+## English
+
+### 0.6.1 (2026-11-30)
+- **Active Space Window Fix**: Clicking **Repair**, **Settings**, or **Zapret Setup** now always presents the window on the currently active macOS Desktop / Space instead of jumping to another Desktop.
+- **GitHub & Release Polish**: Added MIT `LICENSE`, expanded `PRIVACY.md`, `TERMS.md`, `SECURITY.md`, `.gitignore`, volume icon integration in `Scripts/package-dmg.sh`, and verified DMG + source release artifacts.
+
+### 0.6.0 (2026-11-30)
+- **Proactive Auto-Repair («Автопочинка»)**: Added diagnostic analyzer (`RepairAnalyzer`), live system inspector (`lsof`, `ps`, `scutil`, direct `--noproxy *` connectivity check, active VPN app detection), proactive *"Try to fix?"* popover banner, per-card quick fix triggers, and a dedicated Repair panel with step-by-step live status and explicit opt-in handling for occupied ports.
+
+### 0.5.9 (2026-11-30)
+- Moved Zapret default port from `10808` to `10880` with automatic free-port fallback (`10880–10950`) to prevent collisions with local VPN cores (`10808`/`10809`).
+- Prevented title wrapping on `TG WS Proxy` inside the 348pt popover.
+
+### 0.5.7 – 0.5.8 (2026-11-30)
+- Introduced Kontur's original minimalist Split-K vector brand mark and app icon.
+- Redesigned menu bar popover (**«Пульс»**) with automatic macOS Light & Dark theme support and smooth CoreAnimation status indicators.
+
+### 0.5.4 – 0.5.6 (2026-11-30)
+- Added automatic Direct Mode (Touch ID) fallback when ad-hoc `SMAppService` daemons encounter macOS Launch Constraints.
+- Fixed pipe-EOF deadlock in `ProxyCheck`, off-main-actor `SCPreferences` locking, non-blocking route release teardown, and 6 ordered Zapret strategies with strict real-endpoint checks (`YouTube`, `YT Media`, `Discord`).
+
+---
+
+## Русский
+
+### 0.6.1 (2026-11-30)
+- **Исправление переключения рабочих столов (Spaces)**: окна «Автопочинки», «Настроек» и мастера «Настройка Zapret» теперь всегда открываются на текущем активном рабочем столе macOS и не перекидывают на другой экран.
+- **Подготовка к публикации на GitHub**: добавлена лицензия `LICENSE` (MIT), расширены `PRIVACY.md`, `TERMS.md`, `SECURITY.md`, `.gitignore`, добавлена иконка тома в DMG (`Scripts/package-dmg.sh`) и собраны релизные артефакты.
+
+### 0.6.0 (2026-11-30)
+- **Проактивная «Автопочинка»**: диагностика первопричин сбоев (VPN, сторонний системный прокси, зависшие бэкапы маршрута, занятые порты, зависшие процессы Kontur, битый `telegram.key`, отсутствие интернета, сбой профилей), баннер *«Попробовать починить?»* в меню, кнопки починки в карточках и отдельное окно с живым прогрессом и проверкой результата.
+
+### 0.5.9 (2026-11-30)
+- Порт Zapret по умолчанию перенесён с `10808` на `10880` с автоподбором свободного порта (`10880–10950`) при конфликтах.
+- Исправлен перенос названия `TG WS Proxy` на две строки в меню.
+
+### 0.5.7 – 0.5.8 (2026-11-30)
+- Создан минималистичный логотип и иконка Kontur (Split-K).
+- Обновлён дизайн меню («Пульс») с автоматической поддержкой светлой и тёмной темы macOS и плавными индикаторами.
+
+### 0.5.4 – 0.5.6 (2026-11-30)
+- Добавлен автоматический резервный прямой режим (Touch ID) при блокировке фоновой службы macOS.
+- Устранены зависания проверки (`ProxyCheck`), блокировки UI при работе с `SCPreferences`, ложная красная ошибка при выключении Zapret и усилена проверка `YouTube`, `YT Медиа`, `Discord`.

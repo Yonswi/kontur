@@ -1,0 +1,365 @@
+import Darwin
+import Foundation
+import Security
+import SystemConfiguration
+
+private final class AuthState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ref: AuthorizationRef?
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = ref {
+            AuthorizationFree(existing, [])
+            ref = nil
+        }
+    }
+
+    func acquire(forceRefresh: Bool = false) throws -> AuthorizationRef {
+        lock.lock()
+        defer { lock.unlock() }
+        if forceRefresh, let existing = ref {
+            AuthorizationFree(existing, [])
+            ref = nil
+        }
+        if let existing = ref {
+            return existing
+        }
+        var created: AuthorizationRef?
+        guard AuthorizationCreate(nil, nil, [], &created) == errAuthorizationSuccess,
+              let created else {
+            throw SystemSOCKS.Failure("macOS did not grant permission to change proxy settings",
+                                      "macOS не выдала разрешение на изменение прокси")
+        }
+        let status: OSStatus = "system.services.systemconfiguration.network".withCString { name in
+            var item = AuthorizationItem(name: name, valueLength: 0, value: nil, flags: 0)
+            return withUnsafeMutablePointer(to: &item) { pointer in
+                var rights = AuthorizationRights(count: 1, items: pointer)
+                let flags: AuthorizationFlags = [.interactionAllowed, .extendRights, .preAuthorize]
+                return AuthorizationCopyRights(created, &rights, nil, flags, nil)
+            }
+        }
+        if status == errAuthorizationCanceled {
+            AuthorizationFree(created, [])
+            throw SystemSOCKS.Failure("Authorization was canceled", "Авторизация отменена")
+        }
+        guard status == errAuthorizationSuccess else {
+            AuthorizationFree(created, [])
+            throw SystemSOCKS.Failure("macOS did not grant permission to change proxy settings",
+                                      "macOS не выдала разрешение на изменение прокси")
+        }
+        ref = created
+        return created
+    }
+}
+
+enum SystemSOCKS {
+    enum BackupStatus: Equatable, Sendable {
+        case none, valid(service: String, port: Int), corrupted
+    }
+
+    struct ConflictingProxyInfo: Equatable, Sendable {
+        let serviceID: String
+        let activeKinds: [String]
+        var summary: String { activeKinds.joined(separator: ", ") }
+    }
+
+    private static let backupKey = "zapret.systemSOCKS.backup"
+    private static let enabled = kSCPropNetProxiesSOCKSEnable as String
+    private static let host = kSCPropNetProxiesSOCKSProxy as String
+    private static let portKey = kSCPropNetProxiesSOCKSPort as String
+    private static let keys = [enabled, host, portKey]
+    private static let authState = AuthState()
+    private static var defaults: UserDefaults {
+        geteuid() == 0 ? (UserDefaults(suiteName: "local.kontur.network") ?? .standard) : .standard
+    }
+
+    static var hasBackup: Bool { defaults.dictionary(forKey: backupKey) != nil }
+
+    static var backupStatus: BackupStatus {
+        guard let backup = defaults.dictionary(forKey: backupKey) else { return .none }
+        guard let service = backup["service"] as? String, !service.isEmpty,
+              let port = backup["port"] as? Int, (1024...65535).contains(port),
+              backup["previous"] as? [String: Any] != nil else {
+            return .corrupted
+        }
+        return .valid(service: service, port: port)
+    }
+
+    static func resetAuthorization() {
+        authState.reset()
+    }
+
+    static func isActive(port: Int) -> Bool {
+        guard let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any] else { return false }
+        return (settings[enabled] as? NSNumber)?.boolValue == true
+            && settings[host] as? String == "127.0.0.1"
+            && settings[portKey] as? Int == port
+    }
+
+    static func enable(port: Int) throws {
+        guard !hasBackup else { throw Failure("Previous network settings have not been restored", "Прежние настройки сети ещё не восстановлены") }
+        let services = primaryServices()
+        guard let service = services.first else { throw Failure("No active macOS network service", "Нет активной сетевой службы macOS") }
+        do {
+            try update(service) { settings in
+                let conflicting = [enabled, "HTTPEnable", "HTTPSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
+                guard !conflicting.contains(where: { (settings[$0] as? NSNumber)?.boolValue == true }) else {
+                    throw Failure("The active network already has a system proxy", "В активной сети уже настроен системный прокси")
+                }
+                var previous: [String: Any] = [:]
+                for key in keys { previous[key] = settings[key] }
+                defaults.set(["service": service, "port": port, "previous": previous], forKey: backupKey)
+                guard defaults.synchronize() else {
+                    defaults.removeObject(forKey: backupKey)
+                    throw Failure("Could not save previous network settings", "Не удалось сохранить прежние настройки сети")
+                }
+                settings[enabled] = 1
+                settings[host] = "127.0.0.1"
+                settings[portKey] = port
+                return true
+            }
+        } catch let error as Failure {
+            if isVPNPrimary() && error.errorDescription == Failure("Could not find proxy settings for the selected network", "Не найдены настройки прокси выбранной сети").errorDescription {
+                throw Failure("A VPN is active — disconnect it before enabling Zapret", "Активен VPN — отключи его перед запуском Zapret")
+            }
+            throw error
+        }
+    }
+
+    static func restore() throws {
+        guard let backup = defaults.dictionary(forKey: backupKey) else { return }
+        guard let service = backup["service"] as? String, !service.isEmpty,
+              let port = backup["port"] as? Int, (1024...65535).contains(port),
+              let previous = backup["previous"] as? [String: Any] else {
+            throw Failure("The saved network settings are invalid", "Сохранённые настройки сети повреждены")
+        }
+        try update(service, allowRemovedService: true, retryApply: {
+            isActive(port: port) && primaryServices().contains(service)
+        }) { settings in
+            guard (settings[enabled] as? NSNumber)?.boolValue == true,
+                  settings[host] as? String == "127.0.0.1",
+                  settings[portKey] as? Int == port else { return false }
+            for key in keys { settings[key] = previous[key] }
+            return true
+        }
+        defaults.removeObject(forKey: backupKey)
+        defaults.synchronize()
+    }
+
+    private static func primaryServices() -> [String] {
+        ["IPv4", "IPv6"].compactMap { family in
+            let key = "State:/Network/Global/" + family
+            return (SCDynamicStoreCopyValue(nil, key as CFString) as? [String: Any])?["PrimaryService"] as? String
+        }
+    }
+
+    static func primaryNetworkServiceIDs() -> [String] {
+        var seen = Set<String>()
+        return primaryServices().filter { seen.insert($0).inserted }
+    }
+
+    static func primaryVPNInterface() -> String? {
+        for family in ["IPv4", "IPv6"] {
+            let key = "State:/Network/Global/" + family
+            guard let global = SCDynamicStoreCopyValue(nil, key as CFString) as? [String: Any],
+                  let iface = global["PrimaryInterface"] as? String else { continue }
+            if iface.hasPrefix("utun") || iface.hasPrefix("ppp") || iface.hasPrefix("ipsec") {
+                guard let service = global["PrimaryService"] as? String else { return iface }
+                if SCDynamicStoreCopyValue(nil, "Setup:/Network/Service/\(service)/Interface" as CFString) == nil {
+                    return iface
+                }
+                if let svcIP = SCDynamicStoreCopyValue(nil, "State:/Network/Service/\(service)/\(family)" as CFString) as? [String: Any],
+                   (svcIP["OverridePrimary"] as? NSNumber)?.boolValue == true {
+                    return iface
+                }
+            }
+        }
+        return nil
+    }
+
+    static func isVPNPrimary() -> Bool {
+        primaryVPNInterface() != nil
+    }
+
+    static func detectConflictingProxies(ignoringLoopbackPort: Int? = nil) -> ConflictingProxyInfo? {
+        let services = primaryNetworkServiceIDs()
+        var readFromPreferences = false
+        if let prefs = SCPreferencesCreate(nil, "Kontur" as CFString, nil) {
+            SCPreferencesSynchronize(prefs)
+            for serviceID in services {
+                guard let service = SCNetworkServiceCopy(prefs, serviceID as CFString),
+                      let proxies = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeProxies),
+                      let settings = SCNetworkProtocolGetConfiguration(proxies) as? [String: Any] else { continue }
+                readFromPreferences = true
+                let kinds = activeProxyDescriptions(in: settings, ignoringLoopbackPort: ignoringLoopbackPort)
+                if !kinds.isEmpty {
+                    return ConflictingProxyInfo(serviceID: serviceID, activeKinds: kinds)
+                }
+            }
+        }
+        if !readFromPreferences, let dynamic = SCDynamicStoreCopyProxies(nil) as? [String: Any] {
+            let kinds = activeProxyDescriptions(in: dynamic, ignoringLoopbackPort: ignoringLoopbackPort)
+            if !kinds.isEmpty {
+                return ConflictingProxyInfo(serviceID: services.first ?? "", activeKinds: kinds)
+            }
+        }
+        return nil
+    }
+
+    static func clearConflictingProxies() throws {
+        let services = primaryNetworkServiceIDs()
+        guard !services.isEmpty else {
+            throw Failure("No active macOS network service", "Нет активной сетевой службы macOS")
+        }
+        if isVPNPrimary() {
+            throw Failure("A VPN is active — disconnect it before enabling Zapret", "Активен VPN — отключи его перед запуском Zapret")
+        }
+        let proxyFlags = [enabled, "HTTPEnable", "HTTPSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
+        let proxyValueKeys = [host, portKey, "HTTPProxy", "HTTPPort", "HTTPSProxy", "HTTPSPort", "ProxyAutoConfigURLString"]
+        for service in services {
+            try update(service) { settings in
+                let dirty = proxyFlags.contains { (settings[$0] as? NSNumber)?.boolValue == true }
+                    || proxyValueKeys.contains { settings[$0] != nil }
+                guard dirty else { return false }
+                for flag in proxyFlags { settings[flag] = 0 }
+                for key in proxyValueKeys { settings.removeValue(forKey: key) }
+                return true
+            }
+        }
+        if hasBackup {
+            defaults.removeObject(forKey: backupKey)
+            defaults.synchronize()
+        }
+    }
+
+    static func forceResetStaleBackup() throws {
+        if case .valid = backupStatus {
+            do {
+                try restore()
+                return
+            } catch let error as Failure {
+                let canceled = Failure("Authorization was canceled", "Авторизация отменена").errorDescription
+                if error.errorDescription == canceled { throw error }
+            }
+        }
+        for service in primaryNetworkServiceIDs() {
+            try update(service, allowRemovedService: true) { settings in
+                guard (settings[enabled] as? NSNumber)?.boolValue == true,
+                      settings[host] as? String == "127.0.0.1" else { return false }
+                for key in keys { settings[key] = nil }
+                return true
+            }
+        }
+        defaults.removeObject(forKey: backupKey)
+        defaults.synchronize()
+    }
+
+    private static func activeProxyDescriptions(in settings: [String: Any], ignoringLoopbackPort: Int?) -> [String] {
+        var kinds: [String] = []
+        if (settings[enabled] as? NSNumber)?.boolValue == true {
+            let sHost = settings[host] as? String ?? ""
+            let sPort = settings[portKey] as? Int
+            let isOwnLoopback = ignoringLoopbackPort != nil && sHost == "127.0.0.1" && sPort == ignoringLoopbackPort
+            if !isOwnLoopback {
+                if !sHost.isEmpty, let sPort {
+                    kinds.append("SOCKS5 \(sHost):\(sPort)")
+                } else {
+                    kinds.append("SOCKS5")
+                }
+            }
+        }
+        if (settings["HTTPEnable"] as? NSNumber)?.boolValue == true {
+            let hHost = settings["HTTPProxy"] as? String ?? ""
+            let hPort = settings["HTTPPort"] as? Int
+            kinds.append(!hHost.isEmpty && hPort != nil ? "HTTP \(hHost):\(hPort!)" : "HTTP")
+        }
+        if (settings["HTTPSEnable"] as? NSNumber)?.boolValue == true {
+            let sHost = settings["HTTPSProxy"] as? String ?? ""
+            let sPort = settings["HTTPSPort"] as? Int
+            kinds.append(!sHost.isEmpty && sPort != nil ? "HTTPS \(sHost):\(sPort!)" : "HTTPS")
+        }
+        if (settings["ProxyAutoConfigEnable"] as? NSNumber)?.boolValue == true {
+            kinds.append("PAC")
+        }
+        if (settings["ProxyAutoDiscoveryEnable"] as? NSNumber)?.boolValue == true {
+            kinds.append(L10n.text("Auto Discovery", "Автообнаружение"))
+        }
+        return kinds
+    }
+
+    private static func update(_ serviceID: String, allowRemovedService: Bool = false,
+                               retryApply: () -> Bool = { false },
+                               change: (inout [String: Any]) throws -> Bool) throws {
+        var forceRefresh = false
+        for attempt in 0..<2 {
+            let preferences: SCPreferences?
+            if geteuid() == 0 {
+                preferences = SCPreferencesCreate(nil, "Kontur" as CFString, nil)
+            } else {
+                let auth = try authState.acquire(forceRefresh: forceRefresh)
+                preferences = SCPreferencesCreateWithAuthorization(nil, "Kontur" as CFString, nil, auth)
+            }
+            guard let prefs = preferences else {
+                throw Failure("Could not open macOS network settings", "Не удалось открыть настройки сети macOS")
+            }
+            guard SCPreferencesLock(prefs, true) else {
+                if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
+                    forceRefresh = true
+                    continue
+                }
+                throw Failure("Could not open macOS network settings", "Не удалось открыть настройки сети macOS")
+            }
+            defer { SCPreferencesUnlock(prefs) }
+            SCPreferencesSynchronize(prefs)
+            guard let service = SCNetworkServiceCopy(prefs, serviceID as CFString) else {
+                if allowRemovedService, let services = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService],
+                   !services.contains(where: { SCNetworkServiceGetServiceID($0) as String? == serviceID }) {
+                    return
+                }
+                throw Failure("Could not find proxy settings for the selected network", "Не найдены настройки прокси выбранной сети")
+            }
+            guard let proxies = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeProxies) else {
+                throw Failure("Could not find proxy settings for the selected network", "Не найдены настройки прокси выбранной сети")
+            }
+            var settings = SCNetworkProtocolGetConfiguration(proxies) as? [String: Any] ?? [:]
+            guard try change(&settings) else {
+                if retryApply() && !SCPreferencesApplyChanges(prefs) {
+                    if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
+                        forceRefresh = true
+                        continue
+                    }
+                    throw Failure("Could not apply the network settings", "Не удалось применить настройки сети")
+                }
+                return
+            }
+            guard SCNetworkProtocolSetConfiguration(proxies, settings as CFDictionary) else {
+                throw Failure("macOS did not apply the proxy settings", "macOS не применила настройки прокси")
+            }
+            guard SCPreferencesCommitChanges(prefs) else {
+                if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
+                    forceRefresh = true
+                    continue
+                }
+                throw Failure("macOS did not apply the proxy settings", "macOS не применила настройки прокси")
+            }
+            guard SCPreferencesApplyChanges(prefs) else {
+                if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
+                    forceRefresh = true
+                    continue
+                }
+                throw Failure("macOS did not apply the proxy settings", "macOS не применила настройки прокси")
+            }
+            return
+        }
+    }
+
+    struct Failure: LocalizedError {
+        let errorDescription: String?
+        init(_ english: String, _ russian: String) {
+            // Keep responses from installed versions compatible with the app's pipe reader.
+            errorDescription = geteuid() == 0 ? russian : L10n.text(english, russian)
+        }
+    }
+}

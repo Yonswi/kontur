@@ -1,0 +1,55 @@
+# macOS Finder & filesystem noise
+.DS_Store
+._.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Build outputs, release images & archives
+/dist/
+/release/
+/.build/
+/DerivedData/
+/build/
+*.app/
+*.dmg
+*.pkg
+*.zip
+*.tar.gz
+/*.sha256
+*.icns
+*.iconset/
+
+# Xcode & SwiftPM user state
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+.swiftpm/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+/.venv/
+/.pytest_cache/
+
+# Secrets, signing identities & certificates
+.env
+.env.*
+*.p12
+*.p8
+*.pem
+*.cer
+*.key
+*.mobileprovision
+*.provisionprofile
+
+# Local developer & agent tooling
+/.gigatool/
+AGENTS.md
+.codex/
+.claude/
+.gemini/
+.vscode/
+.idea/

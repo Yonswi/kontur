@@ -1,0 +1,137 @@
+--- a/proxy/raw_websocket.py
++++ b/proxy/raw_websocket.py
+@@ -1,6 +1,8 @@
+ import os
+ import logging
+ import base64
++import hashlib
++import hmac
+ import struct
+ import asyncio
+ import socket as _socket
+@@ -25,7 +27,6 @@
+ _XOR_TABLES = tuple(bytes(value ^ key for value in range(256)) for key in range(256))
+ 
+ _ssl_ctx = create_ssl_context()
+-_ssl_ctx_fronting = create_ssl_context(check_hostname=False)
+ 
+ class WsHandshakeError(Exception):
+     def __init__(self, status_code: int, status_line: str,
+@@ -111,13 +112,11 @@
+     async def connect(host: str, domain: str, timeout: float = 10.0,
+                       path: str = '/apiws', *,
+                       sni: Optional[str] = None, secure = True) -> 'RawWebSocket':
+-        ssl_context = _ssl_ctx_fronting if sni else _ssl_ctx
+-
+         if sni is None:
+             sni = domain
+ 
+         port = 443 if secure else 80
+-        tls_options = {'ssl': ssl_context, 'server_hostname': sni} if secure else {}
++        tls_options = {'ssl': _ssl_ctx, 'server_hostname': sni} if secure else {}
+         loop = asyncio.get_running_loop()
+         deadline = loop.time() + timeout
+         writer = None
+@@ -162,14 +161,19 @@
+             except ValueError:
+                 status_code = 0
+ 
+-            if status_code == 101:
+-                return RawWebSocket(reader, writer)
+-
+             headers: dict[str, str] = {}
+             for hl in response_lines[1:]:
+                 if ':' in hl:
+                     k, v = hl.split(':', 1)
+                     headers[k.strip().lower()] = v.strip()
++
++            if status_code == 101:
++                nonce = ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
++                expected = base64.b64encode(hashlib.sha1(nonce.encode("ascii")).digest()).decode("ascii")
++                received = headers.get("sec-websocket-accept", "")
++                if not received.isascii() or not hmac.compare_digest(received, expected):
++                    raise WsHandshakeError(0, "Invalid WebSocket accept header")
++                return RawWebSocket(reader, writer)
+ 
+             raise WsHandshakeError(status_code, first_line, headers,
+                                     location=headers.get('location'))
+--- a/proxy/cf_websocket.py
++++ b/proxy/cf_websocket.py
+@@ -40,20 +40,9 @@
+ async def connect_cf_domains(candidates: Iterable[Tuple[str, str]], *, label: str,
+                              secure: bool, path: str = '/apiws', timeout: float = 10.0
+                              ) -> Optional[Tuple[RawWebSocket, str]]:
+-    domains = list(candidates)
+-    retry_single_domain = secure and len(domains) == 1
+-    if retry_single_domain:
+-        domains.append(domains[0])
+-
+     timeouts = 0
+-    tls_first = cf_prefers_tls()
+-
+-    for index, (name, host) in enumerate(domains):
+-        use_tls = secure and (tls_first != bool(timeouts % 2))
+-        if retry_single_domain and index == 1 and timeouts == 0:
+-            # The first try was skipped because of _cf_timeout_until.
+-            use_tls = not tls_first
+-
++    for name, host in candidates:
++        use_tls = secure
+         key = (name, use_tls)
+         retry_at = _cf_timeout_until.get(key)
+         if retry_at is not None:
+@@ -97,7 +86,4 @@
+                 _cf_connection_stats.no_tls += 1
+             return ws, name
+ 
+-        if retry_single_domain:
+-            break
+-
+     return None
+--- a/proxy/tg_ws_proxy.py
++++ b/proxy/tg_ws_proxy.py
+@@ -445,22 +445,10 @@
+         except (OSError, AttributeError):
+             pass
+ 
+-    link_host = get_link_host(proxy_config.host)
+     ftls = proxy_config.fake_tls_domain
+-    dd_link = (f"tg://proxy?server={link_host}"
+-               f"&port={proxy_config.port}"
+-               f"&secret=dd{proxy_config.secret}")
+-    ee_link = ""
+-    if ftls:
+-        domain_hex = ftls.encode('ascii').hex()
+-        ee_link = (f"tg://proxy?server={link_host}"
+-                   f"&port={proxy_config.port}"
+-                   f"&secret=ee{proxy_config.secret}{domain_hex}")
+-
+     log.info("=" * 60)
+     log.info("  Telegram MTProto WS Bridge Proxy")
+     log.info("  Listening on   %s:%d", proxy_config.host, proxy_config.port)
+-    log.info("  Secret:        %s", proxy_config.secret)
+     if ftls:
+         log.info("  Fake TLS:      %s", ftls)
+     log.info("  Target DC IPs:")
+@@ -478,13 +466,6 @@
+     if proxy_config.disable_secure:
+         log.info("  No secure:     enabled (port 80 for CF proxy/worker)")
+     log.info("=" * 60)
+-    log.info("  Connect:")
+-    if ftls:
+-        log.info("    %s", ee_link)
+-    else:
+-        log.info("    %s", dd_link)
+-    log.info("=" * 60)
+-
+     async def log_stats():
+         next_stats = time.monotonic() + 60
+         next_tick = time.monotonic() + 5
+@@ -695,7 +676,6 @@
+             sys.exit(1)
+     else:
+         secret_hex = os.urandom(16).hex()
+-        log.info("Generated secret: %s", secret_hex)
+ 
+     proxy_config.port = args.port
+     proxy_config.host = args.host

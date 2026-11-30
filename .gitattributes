@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+# The build verifies the exact bytes of vendored files.
+/Vendor/** -text
+/Scripts/*.patch -text

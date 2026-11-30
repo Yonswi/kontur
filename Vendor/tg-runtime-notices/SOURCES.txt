@@ -1,0 +1,46 @@
+Kontur bundled Telegram runtime and corresponding upstream sources
+==================================================================
+
+Flowseal TG WS Proxy v1.12.0 (MIT)
+https://github.com/Flowseal/tg-ws-proxy/tree/v1.12.0
+The separately distributed Kontur source includes the proxy package and its patches.
+
+CPython 3.12.16 (Python Software Foundation License)
+https://www.python.org/downloads/release/python-31216/
+https://github.com/python/cpython/tree/v3.12.16
+
+Astral Python Build Standalone 20261124 (MPL-2.0 build recipes)
+https://github.com/astral-sh/python-build-standalone/tree/20261124
+https://github.com/astral-sh/python-build-standalone/blob/20261124/pythonbuild/downloads.json
+The second link identifies the project versions and corresponding sources for linked
+dependencies. The runtime contains OpenSSL 3.5.9 (Apache-2.0), Expat 2.11.0 (MIT),
+SQLite 3.54.1 (public domain), mpdecimal 4.0.0 (BSD-2-Clause), bzip2 1.0.8
+(bzip2-1.0.6), and liblzma 5.8.4 (0BSD).
+https://github.com/openssl/openssl/tree/openssl-3.5.9
+
+Python wheels included in Modules are identified by their dist-info metadata.
+The licenses directories carry the upstream notices for those packages.
+https://pypi.org/project/anyio/4.16.0/
+https://pypi.org/project/certifi/2026.11.20/
+https://pypi.org/project/cffi/2.1.1/
+https://pypi.org/project/cryptography/50.0.2/
+https://pypi.org/project/h11/0.16.0/
+https://pypi.org/project/httpcore/1.0.9/
+https://pypi.org/project/httpx/0.28.1/
+https://pypi.org/project/idna/3.20/
+https://pypi.org/project/pycparser/3.12/
+https://pypi.org/project/typing-extensions/4.16.0/
+
+Corresponding source for the certifi 2026.11.20 CA certificate data (MPL-2.0):
+https://github.com/certifi/python-certifi/tree/2026.11.20
+https://pypi.org/project/certifi/2026.11.20/#files
+
+The cryptography 50.0.2 wheel (Apache-2.0 OR BSD-3-Clause) links a separate
+copy of OpenSSL 4.0.3 (Apache-2.0).
+https://github.com/pyca/cryptography/tree/50.0.2
+https://github.com/openssl/openssl/tree/openssl-4.0.3
+
+The following MIT-licensed HTTP/2 sources are bundled directly:
+https://github.com/python-hyper/h2/tree/v4.4.1
+https://github.com/python-hyper/hpack/tree/v4.2.0
+https://github.com/python-hyper/hyperframe/tree/v6.1.0
