@@ -13,10 +13,14 @@ final class SettingsRouter: ObservableObject {
 }
 
 @MainActor
-final class MenuController: NSObject, NSApplicationDelegate {
+final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let popover = NSPopover()
     private let hosting = NSHostingController(rootView: AnyView(EmptyView()))
+    private var localClickMonitor: Any?
+    private var globalClickMonitor: Any?
+    private var spaceObserver: NSObjectProtocol?
+    private var anchorTimer: Timer?
     private var instanceLock: Int32 = -1
     private lazy var engines = Engine.Kind.allCases.map {
         Engine($0, resources: Bundle.main.resourceURL!,
@@ -52,7 +56,9 @@ final class MenuController: NSObject, NSApplicationDelegate {
         status.button?.action = #selector(togglePopover)
         status.button?.setAccessibilityLabel("Kontur")
         popover.behavior = .transient
+        popover.delegate = self
         popover.animates = false
+        if #available(macOS 14.0, *) { popover.hasFullSizeContent = true }
         hosting.sizingOptions = [.preferredContentSize]
         popover.contentViewController = hosting
         _ = repair
@@ -116,12 +122,67 @@ final class MenuController: NSObject, NSApplicationDelegate {
 
     private func showPopover(_ content: AnyView) {
         guard let button = status.button else { return }
-        hosting.rootView = content
+        hosting.rootView = AnyView(content.background { PopoverMenuBackdrop().ignoresSafeArea() })
         hosting.view.layoutSubtreeIfNeeded()
         popover.contentSize = hosting.view.fittingSize
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            if popover.isShown { trackPopoverDismissal() }
         }
+    }
+
+    private var statusButtonFrame: NSRect? {
+        guard let button = status.button, let window = button.window, window.isVisible else { return nil }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+
+    private func trackPopoverDismissal() {
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+            guard let self, let popoverWindow = hosting.view.window else { return event }
+            var window = event.window
+            while let current = window {
+                if current === popoverWindow { return event }
+                window = current.parent
+            }
+            let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+            // The status button's own action closes the popover on a second click.
+            if statusButtonFrame?.contains(point) != true { popover.performClose(nil) }
+            return event
+        }
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            MainActor.assumeIsolated { self?.popover.performClose(nil) }
+        }
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.popover.performClose(nil) }
+        }
+
+        guard let anchor = statusButtonFrame else {
+            popover.performClose(nil)
+            return
+        }
+        // The system can move status items independently of the popover window.
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.statusButtonFrame != anchor else { return }
+                self.popover.performClose(nil)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        anchorTimer = timer
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if let localClickMonitor { NSEvent.removeMonitor(localClickMonitor) }
+        if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
+        if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
+        anchorTimer?.invalidate()
+        localClickMonitor = nil
+        globalClickMonitor = nil
+        spaceObserver = nil
+        anchorTimer = nil
     }
 
     private func activeScreen() -> NSScreen? {
@@ -474,7 +535,7 @@ private struct PulseZapretCard: View {
     }
 
     private var surfaceColor: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.058 : 0.042)
+        Color.primary.opacity(colorScheme == .dark ? 0.058 : 0.032)
     }
 
     private var probeItems: [(label: String, state: StageDotState, detail: String)] {
@@ -696,8 +757,43 @@ private struct PulseTelegramCard: View {
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 11).fill(Color.primary.opacity(colorScheme == .dark ? 0.058 : 0.042)))
+        .background(RoundedRectangle(cornerRadius: 11).fill(Color.primary.opacity(colorScheme == .dark ? 0.058 : 0.032)))
         .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(borderColor, lineWidth: 0.75))
+    }
+}
+
+private struct PopoverMenuBackdrop: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            // Layer menu-calibrated frost over NSPopover's live Liquid Glass
+            // so Kontur matches NSMenu brightness/opacity in Light & Dark modes
+            // without replacing Liquid Glass with flat legacy blur.
+            if colorScheme == .dark {
+                Color(nsColor: .windowBackgroundColor).opacity(0.42)
+            } else {
+                Color.white.opacity(0.56)
+            }
+        } else {
+            MenuMaterialView()
+        }
+    }
+}
+
+private struct MenuMaterialView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .menu
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.material = .menu
+        view.blendingMode = .behindWindow
+        view.state = .active
     }
 }
 
@@ -1405,6 +1501,7 @@ struct SettingsView: View {
                     }
                 }
                 .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {

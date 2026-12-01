@@ -4,6 +4,14 @@
 
 ## English
 
+### 0.6.4 (2026-12-01)
+
+- Made the menu background less transparent and more consistent across the dashboard and settings.
+
+### 0.6.3 (2026-12-01)
+
+- The popover dismisses on outside clicks, when changing macOS Spaces, and when its menu bar icon moves.
+
 ### 0.6.2 (2026-12-01)
 
 - Settings and Activity now open inside the Kontur menu on the current macOS desktop.
@@ -32,6 +40,14 @@
 ---
 
 ## Русский
+
+### 0.6.4 (2026-12-01)
+
+- Фон меню стал плотнее и выглядит единообразно на главном экране и в настройках.
+
+### 0.6.3 (2026-12-01)
+
+- Меню закрывается при клике снаружи, смене рабочего стола и сдвиге значка Kontur в строке меню.
 
 ### 0.6.2 (2026-12-01)
 
