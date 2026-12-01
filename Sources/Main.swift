@@ -28,13 +28,15 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     private lazy var repair = RepairCoordinator(
         engines: engines,
-        openInstaller: { [weak self] in self?.showNetworkGuide() },
+        openInstaller: { [weak self] in
+            self?.popover.performClose(nil)
+            self?.showNetworkGuide()
+        },
         openActivity: { [weak self] in
             self?.showSettings(tab: 1)
         }
     )
     private var networkGuide: NSPanel?
-    private var repairPanel: NSPanel?
     private var quitting = false
     private var launchInstalled: [String]?
     private static let resumeZapret = "--setup-zapret"
@@ -106,7 +108,6 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             },
             openRepair: { [weak self] autoStart in
-                self?.popover.performClose(nil)
                 self?.showRepair(autoStart: autoStart)
             },
             openSettings: { [weak self] in self?.showSettings(tab: 0) },
@@ -215,27 +216,19 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
-    private func showRepair(autoStart: Bool) {
-        if repairPanel == nil {
-            let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 472, height: 500),
-                styleMask: [.titled, .closable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            panel.title = L10n.text("Kontur — Auto-Repair", "Kontur — автопочинка")
-            panel.isReleasedWhenClosed = false
-            panel.hidesOnDeactivate = false
-            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-            panel.contentViewController = NSHostingController(rootView: RepairPanelView(
-                coordinator: repair,
-                close: { [weak panel] in panel?.close() }
-            ))
-            repairPanel = panel
-        }
-        guard let repairPanel else { return }
-        repairPanel.title = L10n.text("Kontur — Auto-Repair", "Kontur — автопочинка")
-        presentOnActiveSpace(repairPanel)
+    private func showRepair(autoStart: Bool, fromSettings: Bool = false) {
+        let availableHeight = status.button?.window?.screen?.visibleFrame.height ?? 550
+        showPopover(AnyView(RepairPopoverView(
+            coordinator: repair,
+            back: { [weak self] in
+                if fromSettings {
+                    self?.showSettings(tab: 0)
+                } else {
+                    self?.showDashboard()
+                }
+            }
+        )
+        .frame(width: 420, height: min(475, max(260, availableHeight - 36)))))
         Task { @MainActor [weak self] in
             await self?.repair.openAndScan(autoStart: autoStart)
         }
@@ -342,10 +335,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         showPopover(AnyView(SettingsView(
             engines: engines, initialTab: tab, back: { [weak self] in self?.showDashboard() },
             openTelegram: openTelegram, copyTelegramLink: copyTelegramLink, copySOCKSAddress: copySOCKSAddress,
-            openRepair: { [weak self] in
-                self?.popover.performClose(nil)
-                self?.showRepair(autoStart: false)
-            }
+            openRepair: { [weak self] in self?.showRepair(autoStart: false, fromSettings: true) }
         )
         .frame(width: 420, height: min(475, max(260, availableHeight - 36)))))
     }
@@ -1676,9 +1666,9 @@ struct JournalView: View {
     }
 }
 
-struct RepairPanelView: View {
+struct RepairPopoverView: View {
     @ObservedObject var coordinator: RepairCoordinator
-    let close: @MainActor () -> Void
+    let back: @MainActor () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     private var surfaceFill: Color {
@@ -1692,7 +1682,12 @@ struct RepairPanelView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                KonturIconView(size: 24)
+                Button(action: back) {
+                    Image(systemName: "chevron.left")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(L10n.text("Back", "Назад"))
+                KonturIconView(size: 20)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(L10n.text("Auto-Repair", "Автопочинка"))
                         .font(.system(size: 14, weight: .semibold))
@@ -1801,7 +1796,7 @@ struct RepairPanelView: View {
                         .disabled(true)
                         .buttonStyle(.borderedProminent)
                 } else if coordinator.report?.hasAutoFixableIssues == true {
-                    Button(L10n.text("Not Now", "Не сейчас"), action: close)
+                    Button(L10n.text("Not Now", "Не сейчас"), action: back)
                         .keyboardShortcut(.cancelAction)
                     Button(L10n.text("Fix", "Починить")) {
                         Task { await coordinator.runRepair() }
@@ -1813,7 +1808,7 @@ struct RepairPanelView: View {
                         Task { await coordinator.scan(includeInternetCheck: true) }
                     }
                     .disabled(coordinator.scanning)
-                    Button(L10n.text("Done", "Готово"), action: close)
+                    Button(L10n.text("Done", "Готово"), action: back)
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                 }
@@ -1821,7 +1816,6 @@ struct RepairPanelView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .frame(minWidth: 460, minHeight: 440)
     }
 
     @ViewBuilder

@@ -6,7 +6,7 @@
 
 **macOS 13+ · Apple Silicon · MIT**
 
-**Kontur (`0.6.4`)** — нативное приложение для строки меню macOS (Apple Silicon, светлая и тёмная тема macOS), управляющее локальными прокси **Zapret (SOCKS5)** и **TG WS Proxy (MTProto)** с встроенной системой **Автопочинки**.
+**Kontur (`0.6.5`)** — нативное приложение для строки меню macOS (Apple Silicon, светлая и тёмная тема macOS), управляющее локальными прокси **Zapret (SOCKS5)** и **TG WS Proxy (MTProto)** с встроенной системой **Автопочинки**.
 
 ## Что умеет Kontur
 
@@ -17,7 +17,7 @@
 
 ## Установка из DMG
 
-1. В [Releases](../../releases/latest) скачай `Kontur-0.6.4.dmg`. Сверь контрольную сумму с файлом `Kontur-0.6.4.sha256` из того же релиза.
+1. В [Releases](../../releases/latest) скачай `Kontur-0.6.5.dmg`. Сверь контрольную сумму с файлом `Kontur-0.6.5.sha256` из того же релиза.
 2. Открой образ `.dmg` и перетащи **`Kontur.app`** в папку **`Программы` (`Applications`)**.
 3. Запусти **Kontur** из «Программ». Значок появится в строке меню.
 
@@ -43,7 +43,7 @@
 
 ## English
 
-Kontur (`0.6.4`) lives cleanly in the macOS menu bar, adapts automatically to macOS Light and Dark appearance, and manages two loopback (`127.0.0.1`) proxies:
+Kontur (`0.6.5`) lives cleanly in the macOS menu bar, adapts automatically to macOS Light and Dark appearance, and manages two loopback (`127.0.0.1`) proxies:
 
 - **Zapret (`tpws` v72.13)** — local SOCKS5 proxy on `127.0.0.1:10880` (with automatic free-port fallback `10880–10950` if another app uses a port). Tests 6 ordered DPI-bypass profiles and displays per-target status pills for **YouTube**, **YT Media**, and **Discord**.
 - **TG WS Proxy (`v1.12.0`)** — bundled Python 3.12 MTProto-over-WebSocket proxy on `127.0.0.1:11443` with TLS verification patches, live **DC2** health check, and 1-click verified Telegram invitation link (`TG ↗`).
@@ -52,7 +52,7 @@ Kontur (`0.6.4`) lives cleanly in the macOS menu bar, adapts automatically to ma
 
 ### Install from DMG (GitHub Release)
 
-1. Download `Kontur-0.6.4.dmg` from [Releases](../../releases/latest) and verify it against the `Kontur-0.6.4.sha256` file in the same release.
+1. Download `Kontur-0.6.5.dmg` from [Releases](../../releases/latest) and verify it against the `Kontur-0.6.5.sha256` file in the same release.
 2. Open the DMG and drag **`Kontur.app`** into **`Applications`**.
 3. Open **Kontur** from Applications.
    - *Ad-hoc signature note*: Until signed with an Apple Developer ID and notarized, macOS Gatekeeper may warn on first launch of a downloaded DMG (`"Kontur cannot be verified"` → **System Settings → Privacy & Security → Open Anyway**, or inspect source and build locally below).

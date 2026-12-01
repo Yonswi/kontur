@@ -4,6 +4,10 @@
 
 ## English
 
+### 0.6.5 (2026-12-01)
+
+- Auto-Repair opens on its own screen from the Kontur menu bar, with diagnostics and repair progress kept there.
+
 ### 0.6.4 (2026-12-01)
 
 - Made the menu background less transparent and more consistent across the dashboard and settings.
@@ -40,6 +44,10 @@
 ---
 
 ## Русский
+
+### 0.6.5 (2026-12-01)
+
+- «Починка» открывается на своём экране из строки меню Kontur. Там же видны результаты диагностики и ход исправления.
 
 ### 0.6.4 (2026-12-01)
 
