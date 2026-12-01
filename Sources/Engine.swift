@@ -32,6 +32,7 @@ final class Engine: ObservableObject, Identifiable {
     @Published private(set) var requested = false
     @Published private(set) var waitingForApproval = false
     @Published private(set) var needsInstallation = false
+    @Published private(set) var needsNetworkAuthorization = false
     @Published private var currentProfile: ProxyProfile?
     var route: String { currentProfile?.name ?? "" }
     var shortRoute: String { currentProfile?.shortName ?? "" }
@@ -54,6 +55,7 @@ final class Engine: ObservableObject, Identifiable {
     private var secret: String?
     private var stopReason: String?
     private var routeSession: UUID?
+    private var restoringNetwork = false
     private var forceNextProfile = false
     private(set) var lastRoutedPort: Int?
     let resources: URL
@@ -139,7 +141,7 @@ final class Engine: ObservableObject, Identifiable {
 
     func startWithTouchID() {
         cancelApprovalAndUseDirectMode()
-        start()
+        start(allowNetworkInteraction: true)
     }
 
     func stopAndWait(timeout: Duration = .seconds(6)) async {
@@ -150,9 +152,9 @@ final class Engine: ObservableObject, Identifiable {
         }
     }
 
-    func startFromMenu(openNetworkSettings: @escaping @MainActor () -> Void) {
+    func startFromMenu(approveService: Bool = false, openNetworkSettings: @escaping @MainActor () -> Void) {
         guard !busy else { return }
-        if kind == .telegram || (NetworkAccess.isInstalled && (NetworkAccess.service.status == .enabled || UserDefaults.standard.bool(forKey: NetworkAccess.preferDirectKey))) {
+        if kind == .telegram || (NetworkAccess.isInstalled && !approveService) {
             start(openTelegram: kind == .telegram)
             return
         }
@@ -162,6 +164,7 @@ final class Engine: ObservableObject, Identifiable {
             openNetworkSettings()
             return
         }
+        NetworkAccess.resetDaemonFallback()
         waitingForApproval = true
         set(.off)
         approvalTask = Task { [weak self] in
@@ -187,8 +190,9 @@ final class Engine: ObservableObject, Identifiable {
         }
     }
 
-    func start(openTelegram: Bool = false) {
+    func start(openTelegram: Bool = false, allowNetworkInteraction: Bool = false) {
         guard supervisor == nil, process == nil else { return }
+        needsNetworkAuthorization = false
         if kind == .zapret {
             guard NetworkAccess.isInstalled else {
                 set(.failed(L10n.text("Move Kontur to Applications and open it from there", "Перемести Kontur в папку «Программы» и открой оттуда")))
@@ -215,16 +219,22 @@ final class Engine: ObservableObject, Identifiable {
             }
         }
         requested = true
-        supervisor = Task { [weak self] in await self?.supervise(openTelegram: openTelegram) }
+        supervisor = Task { [weak self] in
+            await self?.supervise(openTelegram: openTelegram, allowNetworkInteraction: allowNetworkInteraction)
+        }
     }
 
-    private func supervise(openTelegram: Bool) async {
+    private func supervise(openTelegram: Bool, allowNetworkInteraction: Bool) async {
         var offerTelegram = openTelegram
+        var mayAuthorize = allowNetworkInteraction
+        var keepListenerForRestore = false
         defer {
-            if case .failed(let reason) = state {
-                stopProcess(reason: reason)
-            } else {
-                stopProcess()
+            if !keepListenerForRestore {
+                if case .failed(let reason) = state {
+                    stopProcess(reason: reason)
+                } else {
+                    stopProcess()
+                }
             }
             requested = false
             selecting = false
@@ -266,7 +276,9 @@ final class Engine: ObservableObject, Identifiable {
                     let session = UUID()
                     lastRoutedPort = number
                     routeSession = session
-                    try await NetworkAccess.enable(port: number) { [weak self] in
+                    let allowInteraction = mayAuthorize
+                    mayAuthorize = false
+                    try await NetworkAccess.enable(port: number, allowInteraction: allowInteraction) { [weak self] in
                         Task { @MainActor in
                             guard let self, self.routeSession == session else { return }
                             self.routeSession = nil
@@ -292,10 +304,13 @@ final class Engine: ObservableObject, Identifiable {
                                : L10n.text("System SOCKS5 active via Direct Mode (Touch ID)", "Системный SOCKS5 включён в прямом режиме (Touch ID)"))
                     }
                 } catch {
+                    needsNetworkAuthorization = error is SystemSOCKS.AuthorizationRequired
                     let message = error.localizedDescription
                     if await restoreSystemRoute(activationUncertain: true) {
                         await releasePort()
                         if !Task.isCancelled { set(.failed(message)) }
+                    } else {
+                        keepListenerForRestore = SystemSOCKS.isActive(port: Int(port) ?? 0)
                     }
                     return
                 }
@@ -373,7 +388,10 @@ final class Engine: ObservableObject, Identifiable {
                     }
                 }
             }
-            if kind == .zapret, !(await restoreSystemRoute()) { return }
+            if kind == .zapret, !(await restoreSystemRoute()) {
+                keepListenerForRestore = SystemSOCKS.isActive(port: Int(port) ?? 0)
+                return
+            }
             await releasePort()
             if !Task.isCancelled { try? await Task.sleep(for: .seconds(2)) }
         }
@@ -470,12 +488,30 @@ final class Engine: ObservableObject, Identifiable {
         }
     }
 
-    private func restoreSystemRoute(activationUncertain: Bool = false) async -> Bool {
+    func restoreNetworkInteractively() async {
+        guard kind == .zapret, supervisor == nil, !restoringNetwork else { return }
+        restoringNetwork = true
+        defer { restoringNetwork = false }
+        guard await restoreSystemRoute(allowInteraction: true) else { return }
+        needsNetworkAuthorization = false
+        await releasePort()
+        set(.off)
+    }
+
+    func recordStartupRecoveryFailure(_ error: Error) {
+        needsNetworkAuthorization = error is SystemSOCKS.AuthorizationRequired
+        set(.failed(error.localizedDescription))
+    }
+
+    private func restoreSystemRoute(activationUncertain: Bool = false, allowInteraction: Bool = false) async -> Bool {
         systemRouteReady = false
         routeSession = nil
         var problem: String?
-        do { try await NetworkAccess.restore() }
-        catch { problem = error.localizedDescription }
+        do { try await NetworkAccess.restore(allowInteraction: allowInteraction) }
+        catch {
+            if error is SystemSOCKS.AuthorizationRequired { needsNetworkAuthorization = true }
+            problem = error.localizedDescription
+        }
 
         guard let number = Int(port) else { return false }
         if (activationUncertain || problem != nil), process?.isRunning == true,
@@ -511,7 +547,7 @@ final class Engine: ObservableObject, Identifiable {
             set(.off)
         } else if kind == .zapret && supervisor != nil {
             set(.stopping)
-        } else {
+        } else if kind != .zapret || !SystemSOCKS.isActive(port: Int(port) ?? 0) {
             stopProcess()
         }
     }

@@ -1,9 +1,12 @@
 import AppKit
 import Foundation
+import Security
 import ServiceManagement
 
 @main struct ApprovalTests {
     @MainActor static func main() async throws {
+        precondition(!SystemSOCKS.authorizationFlags(allowInteraction: false).contains(.interactionAllowed))
+        precondition(SystemSOCKS.authorizationFlags(allowInteraction: true).contains(.interactionAllowed))
         try verifyHelperResponse()
         try await verifyNonblockingTransport()
         try await verifyDaemonFallbackToDirect()

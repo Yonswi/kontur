@@ -10,7 +10,6 @@ enum NetworkAccess {
 
     static let service = SMAppService.daemon(plistName: "local.kontur.network.plist")
     private static let transport = NetworkLeaseTransport()
-    private static let daemonFingerprintKey = "network.daemonFingerprint"
     private static let daemonBrokenFingerprintKey = "network.daemonBrokenFingerprint"
     static let preferDirectKey = "network.preferDirect"
 
@@ -46,9 +45,6 @@ enum NetworkAccess {
     static func register() throws {
         guard isInstalled else { throw Failure(L10n.text("Move Kontur to Applications and open it from there", "Перемести Kontur в папку «Программы» и открой оттуда")) }
         try service.register()
-        if let fingerprint = currentDaemonFingerprint() {
-            UserDefaults.standard.set(fingerprint, forKey: daemonFingerprintKey)
-        }
     }
 
     static func requireApproval() throws {
@@ -57,7 +53,7 @@ enum NetworkAccess {
         }
     }
 
-    static func enable(port: Int, disconnected: @escaping @Sendable () -> Void) async throws {
+    static func enable(port: Int, allowInteraction: Bool = false, disconnected: @escaping @Sendable () -> Void) async throws {
         guard isInstalled else {
             throw Failure(L10n.text("Move Kontur to Applications and open it from there", "Перемести Kontur в папку «Программы» и открой оттуда"))
         }
@@ -72,50 +68,16 @@ enum NetworkAccess {
                     throw Failure(L10n.text("The Kontur network service did not respond", "Сетевая служба Kontur не ответила"))
                 }
                 let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/KonturNetworkClient")
-                let currentFP = currentDaemonFingerprint()
-                let savedFP = UserDefaults.standard.string(forKey: daemonFingerprintKey)
-                if let currentFP, savedFP != currentFP {
-                    try? await service.unregister()
-                    try? service.register()
-                    UserDefaults.standard.set(currentFP, forKey: daemonFingerprintKey)
-                }
-                guard service.status == .enabled else {
-                    markDaemonBroken()
-                    throw Failure(L10n.text("The Kontur network service did not respond", "Сетевая служба Kontur не ответила"))
-                }
                 do {
                     try await transport.enable(port: port, executable: executable, disconnected: disconnected)
-                    if let currentFP {
-                        UserDefaults.standard.set(currentFP, forKey: daemonFingerprintKey)
-                    }
                 } catch {
-                    guard isDaemonInfrastructureFailure(error) else { throw error }
-                    guard savedFP == nil else {
-                        markDaemonBroken()
-                        throw error
-                    }
-                    try? await service.unregister()
-                    try? service.register()
-                    guard service.status == .enabled else {
-                        markDaemonBroken()
-                        throw error
-                    }
-                    do {
-                        try await transport.enable(port: port, executable: executable, disconnected: disconnected)
-                        if let currentFP {
-                            UserDefaults.standard.set(currentFP, forKey: daemonFingerprintKey)
-                        }
-                    } catch {
-                        if isDaemonInfrastructureFailure(error) {
-                            markDaemonBroken()
-                        }
-                        throw error
-                    }
+                    if isDaemonInfrastructureFailure(error) { markDaemonBroken() }
+                    throw error
                 }
             },
             enableDirect: {
                 try await Task.detached(priority: .userInitiated) {
-                    try SystemSOCKS.enable(port: port)
+                    try SystemSOCKS.enable(port: port, allowInteraction: allowInteraction)
                 }.value
             },
             isDaemonFailure: isDaemonInfrastructureFailure
@@ -138,14 +100,14 @@ enum NetworkAccess {
         }
     }
 
-    static func restore() async throws {
+    static func restore(allowInteraction: Bool = false) async throws {
         let mode = activeMode
         if mode == .daemon {
             try await transport.restore()
             activeMode = .none
         } else if mode == .direct || SystemSOCKS.hasBackup {
             try await Task.detached(priority: .userInitiated) {
-                try SystemSOCKS.restore()
+                try SystemSOCKS.restore(allowInteraction: allowInteraction)
             }.value
             activeMode = .none
         } else {

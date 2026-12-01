@@ -16,45 +16,55 @@ private final class AuthState: @unchecked Sendable {
         }
     }
 
-    func acquire(forceRefresh: Bool = false) throws -> AuthorizationRef {
+    func acquire(allowInteraction: Bool, forceRefresh: Bool) throws -> AuthorizationRef {
         lock.lock()
         defer { lock.unlock() }
         if forceRefresh, let existing = ref {
             AuthorizationFree(existing, [])
             ref = nil
         }
-        if let existing = ref {
-            return existing
+        var authorization = ref
+        if authorization == nil {
+            guard AuthorizationCreate(nil, nil, [], &authorization) == errAuthorizationSuccess else {
+                throw SystemSOCKS.AuthorizationRequired()
+            }
         }
-        var created: AuthorizationRef?
-        guard AuthorizationCreate(nil, nil, [], &created) == errAuthorizationSuccess,
-              let created else {
-            throw SystemSOCKS.Failure("macOS did not grant permission to change proxy settings",
-                                      "macOS не выдала разрешение на изменение прокси")
-        }
+        guard let authorization else { throw SystemSOCKS.AuthorizationRequired() }
         let status: OSStatus = "system.services.systemconfiguration.network".withCString { name in
             var item = AuthorizationItem(name: name, valueLength: 0, value: nil, flags: 0)
             return withUnsafeMutablePointer(to: &item) { pointer in
                 var rights = AuthorizationRights(count: 1, items: pointer)
-                let flags: AuthorizationFlags = [.interactionAllowed, .extendRights, .preAuthorize]
-                return AuthorizationCopyRights(created, &rights, nil, flags, nil)
+                return AuthorizationCopyRights(authorization, &rights, nil,
+                                               SystemSOCKS.authorizationFlags(allowInteraction: allowInteraction), nil)
             }
         }
         if status == errAuthorizationCanceled {
-            AuthorizationFree(created, [])
+            if ref == nil { AuthorizationFree(authorization, []) }
             throw SystemSOCKS.Failure("Authorization was canceled", "Авторизация отменена")
         }
         guard status == errAuthorizationSuccess else {
-            AuthorizationFree(created, [])
-            throw SystemSOCKS.Failure("macOS did not grant permission to change proxy settings",
-                                      "macOS не выдала разрешение на изменение прокси")
+            if ref == nil { AuthorizationFree(authorization, []) }
+            throw SystemSOCKS.AuthorizationRequired()
         }
-        ref = created
-        return created
+        ref = authorization
+        return authorization
     }
 }
 
 enum SystemSOCKS {
+    struct AuthorizationRequired: LocalizedError {
+        var errorDescription: String? {
+            L10n.text("Confirm network access to change the system proxy",
+                      "Подтверди сетевой доступ для изменения системного прокси")
+        }
+    }
+
+    static func authorizationFlags(allowInteraction: Bool) -> AuthorizationFlags {
+        var flags: AuthorizationFlags = [.extendRights, .preAuthorize]
+        if allowInteraction { flags.insert(.interactionAllowed) }
+        return flags
+    }
+
     enum BackupStatus: Equatable, Sendable {
         case none, valid(service: String, port: Int), corrupted
     }
@@ -98,12 +108,12 @@ enum SystemSOCKS {
             && settings[portKey] as? Int == port
     }
 
-    static func enable(port: Int) throws {
+    static func enable(port: Int, allowInteraction: Bool = false) throws {
         guard !hasBackup else { throw Failure("Previous network settings have not been restored", "Прежние настройки сети ещё не восстановлены") }
         let services = primaryServices()
         guard let service = services.first else { throw Failure("No active macOS network service", "Нет активной сетевой службы macOS") }
         do {
-            try update(service) { settings in
+            try update(service, allowInteraction: allowInteraction) { settings in
                 let conflicting = [enabled, "HTTPEnable", "HTTPSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
                 guard !conflicting.contains(where: { (settings[$0] as? NSNumber)?.boolValue == true }) else {
                     throw Failure("The active network already has a system proxy", "В активной сети уже настроен системный прокси")
@@ -128,14 +138,14 @@ enum SystemSOCKS {
         }
     }
 
-    static func restore() throws {
+    static func restore(allowInteraction: Bool = false) throws {
         guard let backup = defaults.dictionary(forKey: backupKey) else { return }
         guard let service = backup["service"] as? String, !service.isEmpty,
               let port = backup["port"] as? Int, (1024...65535).contains(port),
               let previous = backup["previous"] as? [String: Any] else {
             throw Failure("The saved network settings are invalid", "Сохранённые настройки сети повреждены")
         }
-        try update(service, allowRemovedService: true, retryApply: {
+        try update(service, allowRemovedService: true, allowInteraction: allowInteraction, retryApply: {
             isActive(port: port) && primaryServices().contains(service)
         }) { settings in
             guard (settings[enabled] as? NSNumber)?.boolValue == true,
@@ -290,6 +300,7 @@ enum SystemSOCKS {
     }
 
     private static func update(_ serviceID: String, allowRemovedService: Bool = false,
+                               allowInteraction: Bool = false,
                                retryApply: () -> Bool = { false },
                                change: (inout [String: Any]) throws -> Bool) throws {
         var forceRefresh = false
@@ -298,7 +309,8 @@ enum SystemSOCKS {
             if geteuid() == 0 {
                 preferences = SCPreferencesCreate(nil, "Kontur" as CFString, nil)
             } else {
-                let auth = try authState.acquire(forceRefresh: forceRefresh)
+                let auth = try authState.acquire(allowInteraction: allowInteraction && attempt == 0,
+                                                 forceRefresh: forceRefresh)
                 preferences = SCPreferencesCreateWithAuthorization(nil, "Kontur" as CFString, nil, auth)
             }
             guard let prefs = preferences else {

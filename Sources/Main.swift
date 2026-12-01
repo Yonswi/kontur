@@ -7,28 +7,28 @@ import SwiftUI
 
 @MainActor
 final class SettingsRouter: ObservableObject {
-    @Published var selectedTab = 0
+    @Published var selectedTab: Int
+
+    init(tab: Int) { selectedTab = tab }
 }
 
 @MainActor
-final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class MenuController: NSObject, NSApplicationDelegate {
     private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let menu = NSMenu()
+    private let popover = NSPopover()
+    private let hosting = NSHostingController(rootView: AnyView(EmptyView()))
     private var instanceLock: Int32 = -1
     private lazy var engines = Engine.Kind.allCases.map {
         Engine($0, resources: Bundle.main.resourceURL!,
                launcher: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/EngineRunner"))
     }
-    private let router = SettingsRouter()
     private lazy var repair = RepairCoordinator(
         engines: engines,
         openInstaller: { [weak self] in self?.showNetworkGuide() },
         openActivity: { [weak self] in
-            self?.router.selectedTab = 1
-            self?.showSettings()
+            self?.showSettings(tab: 1)
         }
     )
-    private var settings: NSWindow?
     private var networkGuide: NSPanel?
     private var repairPanel: NSPanel?
     private var quitting = false
@@ -48,89 +48,80 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.applicationIconImage = KonturLogo.appIcon(size: 256)
         status.button?.image = KonturLogo.menuBarIcon()
         status.button?.toolTip = "Kontur"
-        menu.delegate = self
-        menu.autoenablesItems = false
-        status.menu = menu
+        status.button?.target = self
+        status.button?.action = #selector(togglePopover)
+        status.button?.setAccessibilityLabel("Kontur")
+        popover.behavior = .transient
+        popover.animates = false
+        hosting.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = hosting
         _ = repair
+
         let arguments = ProcessInfo.processInfo.arguments
-        let startEngines: @MainActor () -> Void = { [weak self] in
-            guard let self else { return }
-            let resumingSetup = NetworkAccess.isInstalled && arguments.contains(Self.resumeZapret)
-            for engine in self.engines {
-                if resumingSetup && engine.kind == .zapret {
-                    engine.startFromMenu { [weak self] in self?.showNetworkGuide() }
-                } else if engine.autostart || (resumingSetup && engine.kind == .telegram && arguments.contains(Self.resumeTelegram)) {
+        let resumingSetup = NetworkAccess.isInstalled && arguments.contains(Self.resumeZapret)
+        Task { @MainActor in
+            var canStartZapret = true
+            do {
+                try await NetworkAccess.restore()
+            } catch {
+                canStartZapret = false
+                engines.first { $0.kind == .zapret }?.recordStartupRecoveryFailure(error)
+            }
+            guard !quitting else { return }
+            for engine in engines {
+                if engine.kind == .zapret && !canStartZapret { continue }
+                if engine.autostart || (resumingSetup && (engine.kind == .zapret || arguments.contains(Self.resumeTelegram))) {
                     engine.start()
                 }
             }
         }
-        if SystemSOCKS.hasBackup {
-            Task { @MainActor in
-                do {
-                    try await Task.detached(priority: .userInitiated) {
-                        try SystemSOCKS.restore()
-                    }.value
-                    startEngines()
-                } catch {
-                    NSApp.activate(ignoringOtherApps: true)
-                    let alert = NSAlert(error: error)
-                    alert.messageText = L10n.text("Could not restore the network settings", "Не удалось восстановить сетевые настройки «Kontur»")
-                    alert.runModal()
-                }
-            }
+    }
+
+    @objc private func togglePopover() {
+        if popover.isShown {
+            popover.performClose(nil)
         } else {
-            startEngines()
+            repair.resetDismissedConfirmation()
+            showDashboard()
         }
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        repair.resetDismissedConfirmation()
-        let dashboard = NSMenuItem()
-        let view = NSHostingView(rootView: MenuDashboard(
+    private func showDashboard() {
+        showPopover(AnyView(MenuDashboard(
             engines: engines,
             repair: repair,
-            openNetworkSettings: { [weak self, weak menu] in
-                menu?.cancelTracking()
-                DispatchQueue.main.async { self?.showNetworkGuide() }
-            },
-            openRepair: { [weak self, weak menu] autoStart in
-                menu?.cancelTracking()
-                DispatchQueue.main.async { self?.showRepair(autoStart: autoStart) }
-            },
-            openSettings: { [weak self, weak menu] in
-                menu?.cancelTracking()
-                DispatchQueue.main.async {
-                    self?.router.selectedTab = 0
-                    self?.showSettings()
+            openNetworkSettings: { [weak self] in
+                guard let self else { return }
+                if NetworkAccess.isInstalled {
+                    showSettings(tab: 0)
+                } else {
+                    popover.performClose(nil)
+                    showNetworkGuide()
                 }
             },
-            openActivity: { [weak self, weak menu] in
-                menu?.cancelTracking()
-                DispatchQueue.main.async {
-                    self?.router.selectedTab = 1
-                    self?.showSettings()
-                }
+            openRepair: { [weak self] autoStart in
+                self?.popover.performClose(nil)
+                self?.showRepair(autoStart: autoStart)
             },
-            openTelegram: { [weak self, weak menu] in
-                menu?.cancelTracking()
-                DispatchQueue.main.async { self?.openTelegram() }
+            openSettings: { [weak self] in self?.showSettings(tab: 0) },
+            openActivity: { [weak self] in self?.showSettings(tab: 1) },
+            openTelegram: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.openTelegram()
             },
-            restoreNetwork: { [weak self, weak menu] in
-                menu?.cancelTracking()
-                DispatchQueue.main.async { self?.restoreNetwork() }
-            },
-            quitApp: { [weak self, weak menu] in
-                menu?.cancelTracking()
-                DispatchQueue.main.async { self?.quit() }
-            }
-        ))
-        view.frame = NSRect(x: 0, y: 0, width: 348, height: 10)
-        view.layoutSubtreeIfNeeded()
-        let fitting = view.fittingSize
-        view.frame = NSRect(x: 0, y: 0, width: 348, height: max(fitting.height, 210))
-        dashboard.view = view
-        menu.addItem(dashboard)
+            restoreNetwork: { [weak self] in self?.restoreNetwork() },
+            quitApp: { [weak self] in self?.quit() }
+        )))
+    }
+
+    private func showPopover(_ content: AnyView) {
+        guard let button = status.button else { return }
+        hosting.rootView = content
+        hosting.view.layoutSubtreeIfNeeded()
+        popover.contentSize = hosting.view.fittingSize
+        if !popover.isShown {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
     }
 
     private func activeScreen() -> NSScreen? {
@@ -225,17 +216,9 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 
-    @objc private func restoreNetwork() {
-        Task { @MainActor in
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    try SystemSOCKS.restore()
-                }.value
-            } catch {
-                NSApp.activate(ignoringOtherApps: true)
-                NSAlert(error: error).runModal()
-            }
-        }
+    private func restoreNetwork() {
+        guard let zapret = engines.first(where: { $0.kind == .zapret }) else { return }
+        Task { await zapret.restoreNetworkInteractively() }
     }
 
     @objc private func openTelegram() {
@@ -293,26 +276,17 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func showSettings() {
-        if settings == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 460),
-                                  styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                                  backing: .buffered, defer: false)
-            window.title = L10n.text("Kontur — Settings", "Kontur — настройки")
-            window.isReleasedWhenClosed = false
-            window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-            window.contentViewController = NSHostingController(rootView: SettingsView(
-                engines: engines, router: router, openTelegram: openTelegram,
-                copyTelegramLink: copyTelegramLink, copySOCKSAddress: copySOCKSAddress,
-                openRepair: { [weak self] in self?.showRepair(autoStart: false) },
-                updateTitle: { [weak window] in
-                    window?.title = L10n.text("Kontur — Settings", "Kontur — настройки")
-                }))
-            settings = window
-        }
-        if let settings {
-            presentOnActiveSpace(settings)
-        }
+    private func showSettings(tab: Int) {
+        let availableHeight = status.button?.window?.screen?.visibleFrame.height ?? 550
+        showPopover(AnyView(SettingsView(
+            engines: engines, initialTab: tab, back: { [weak self] in self?.showDashboard() },
+            openTelegram: openTelegram, copyTelegramLink: copyTelegramLink, copySOCKSAddress: copySOCKSAddress,
+            openRepair: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.showRepair(autoStart: false)
+            }
+        )
+        .frame(width: 420, height: min(475, max(260, availableHeight - 36)))))
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -390,7 +364,8 @@ struct MenuDashboard: View {
                     )
                 } else if repair.dismissedJustNow {
                     PulseRepairDismissedNote()
-                } else if SystemSOCKS.hasBackup && !(zapret?.requested ?? false) {
+                }
+                if SystemSOCKS.hasBackup && !(zapret?.requested ?? false) {
                     PulseRestoreButton(action: restoreNetwork)
                 }
             }
@@ -561,6 +536,16 @@ private struct PulseZapretCard: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
                             .background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07), in: Capsule())
+                    } else if engine.needsNetworkAuthorization && !SystemSOCKS.hasBackup {
+                        Menu(L10n.text("Allow…", "Разрешить…")) {
+                            Button(L10n.text("Connect Network Service", "Подключить сетевую службу")) {
+                                engine.startFromMenu(approveService: true, openNetworkSettings: openNetworkSettings)
+                            }
+                            Button(L10n.text("Use Touch ID", "Через Touch ID"), action: engine.startWithTouchID)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .disabled(engine.busy)
                     } else if isFailed {
                         Button {
                             openRepair(true)
@@ -1304,19 +1289,52 @@ final class LoginState: ObservableObject {
 
 struct SettingsView: View {
     let engines: [Engine]
-    @ObservedObject var router: SettingsRouter
+    @StateObject private var router: SettingsRouter
+    let back: () -> Void
     let openTelegram: () -> Void
     let copyTelegramLink: () -> Void
     let copySOCKSAddress: () -> Void
     let openRepair: () -> Void
-    let updateTitle: () -> Void
     @AppStorage(L10n.preferenceKey) private var language = L10n.Choice.system.rawValue
     @StateObject private var login = LoginState()
     @AppStorage(CheckInterval.key) private var checkInterval = CheckInterval.balanced.rawValue
 
+    init(engines: [Engine], initialTab: Int, back: @escaping () -> Void,
+         openTelegram: @escaping () -> Void, copyTelegramLink: @escaping () -> Void,
+         copySOCKSAddress: @escaping () -> Void, openRepair: @escaping () -> Void) {
+        self.engines = engines
+        _router = StateObject(wrappedValue: SettingsRouter(tab: initialTab))
+        self.back = back
+        self.openTelegram = openTelegram
+        self.copyTelegramLink = copyTelegramLink
+        self.copySOCKSAddress = copySOCKSAddress
+        self.openRepair = openRepair
+    }
+
     var body: some View {
-        TabView(selection: $router.selectedTab) {
-            ScrollView {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button(action: back) {
+                    Image(systemName: "chevron.left")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(L10n.text("Back to Kontur", "Назад в Kontur"))
+                KonturIconView(size: 20)
+                Text("Kontur").font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+                Picker("", selection: $router.selectedTab) {
+                    Text(L10n.text("Settings", "Настройки")).tag(0)
+                    Text(L10n.text("Activity", "Журнал")).tag(1)
+                }
+                .labelsHidden()
+                .accessibilityLabel(L10n.text("Section", "Раздел"))
+                .pickerStyle(.segmented)
+                .fixedSize()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            Divider()
+            if router.selectedTab == 0 {
                 Form {
                     Section {
                         Picker(L10n.text("Language", "Язык"), selection: $language) {
@@ -1337,7 +1355,7 @@ struct SettingsView: View {
                     Section(L10n.text("Zapret Network Access", "Сетевой доступ Zapret")) {
                         if login.usingDirectMode {
                             Label(L10n.text("Direct macOS mode (Touch ID)", "Прямой режим macOS (Touch ID)"), systemImage: "touchid")
-                            Text(L10n.text("Used automatically when the background service is blocked by macOS or skipped. Ask once per session to enable/restore SOCKS5.", "Используется автоматически, если фоновая служба заблокирована macOS или пропущена. Запрашивает подтверждение macOS при переключении SOCKS5."))
+                            Text(L10n.text("If access expires, Kontur offers a separate confirmation button.", "Если разрешение истечёт, Kontur покажет отдельную кнопку подтверждения."))
                                 .font(.caption).foregroundStyle(.secondary)
                             Button(L10n.text("Reset & Re-register Service", "Сбросить и перерегистрировать службу")) {
                                 try? NetworkAccess.service.unregister()
@@ -1387,24 +1405,18 @@ struct SettingsView: View {
                     }
                 }
                 .formStyle(.grouped)
-            }
-            .tabItem { Label(L10n.text("Settings", "Настройки"), systemImage: "gear") }
-            .tag(0)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    ForEach(engines) { JournalView(engine: $0) }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(engines) { JournalView(engine: $0) }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding()
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .tabItem { Label(L10n.text("Activity", "Журнал"), systemImage: "list.bullet.rectangle") }
-            .tag(1)
         }
         .id(language)
-        .padding(12)
-        .frame(minWidth: 530, minHeight: 410)
         .onAppear { login.refresh() }
-        .onChange(of: language) { _ in updateTitle() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             login.refresh()
         }
@@ -1502,7 +1514,7 @@ struct EngineSettings: View {
             }
             Toggle(L10n.text("Start When Kontur Opens", "Запускать при открытии Kontur"), isOn: $engine.autostart)
             if engine.kind == .zapret {
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
                     Button(L10n.text("Check Now", "Проверить связь"), action: { engine.recheckNow() })
                         .disabled(engine.state != .running || engine.selecting)
                     Button(L10n.text("Next Profile", "Сменить профиль"), action: { engine.switchProfile() })
@@ -1510,7 +1522,7 @@ struct EngineSettings: View {
                     Button(L10n.text("Copy SOCKS5 Address", "Скопировать SOCKS5"), action: copySOCKSAddress)
                 }
             } else {
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
                     Button(L10n.text("Connect in Telegram…", "Подключить в Telegram…"), action: openTelegram).disabled(engine.proxyLink == nil)
                     Button(L10n.text("Copy MTProto Link", "Скопировать ссылку MTProto"), action: copyTelegramLink).disabled(engine.proxyLink == nil)
                 }

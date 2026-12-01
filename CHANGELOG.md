@@ -4,6 +4,12 @@
 
 ## English
 
+### 0.6.2 (2026-12-01)
+
+- Settings and Activity now open inside the Kontur menu on the current macOS desktop.
+- Starting Kontur and toggling Zapret no longer request interactive authorization automatically. If macOS requires permission, Kontur offers a separate confirmation action.
+- If macOS still routes traffic through Zapret during shutdown, Kontur keeps the local listener available while the route is restored.
+
 ### 0.6.1 (2026-11-30)
 - **Active Space Window Fix**: Clicking **Repair**, **Settings**, or **Zapret Setup** now always presents the window on the currently active macOS Desktop / Space instead of jumping to another Desktop.
 - **GitHub & Release Polish**: Added MIT `LICENSE`, expanded `PRIVACY.md`, `TERMS.md`, `SECURITY.md`, `.gitignore`, volume icon integration in `Scripts/package-dmg.sh`, and verified DMG + source release artifacts.
@@ -26,6 +32,12 @@
 ---
 
 ## Русский
+
+### 0.6.2 (2026-12-01)
+
+- Настройки и журнал открываются внутри меню Kontur на текущем рабочем столе macOS.
+- При запуске Kontur и переключении Zapret подтверждение не открывается автоматически. Если macOS требует разрешение, Kontur показывает отдельную кнопку в меню.
+- Если при выключении Zapret macOS ещё использует системный SOCKS5, Kontur сохраняет локальный прокси доступным до восстановления маршрута.
 
 ### 0.6.1 (2026-11-30)
 - **Исправление переключения рабочих столов (Spaces)**: окна «Автопочинки», «Настроек» и мастера «Настройка Zapret» теперь всегда открываются на текущем активном рабочем столе macOS и не перекидывают на другой экран.
