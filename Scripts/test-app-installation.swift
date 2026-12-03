@@ -26,7 +26,11 @@ import Foundation
         } catch is AppInstallation.Failure {}
         let revised = try AppInstallation.plan(source: source, destination: destination)
         precondition(revised.action == .replace && revised != update)
-        try AppInstallation.install(source: source, destination: destination, plan: revised)
+        let backup = try AppInstallation.install(source: source, destination: destination, plan: revised, keepBackup: true)!
+        try AppInstallation.rollBack(destination: destination, backup: backup, plan: revised)
+        let rolledBack = try AppInstallation.plan(source: source, destination: destination)
+        precondition(rolledBack == revised)
+        try AppInstallation.install(source: source, destination: destination, plan: rolledBack)
         let updated = try AppInstallation.plan(source: source, destination: destination)
         precondition(updated.action == .openInstalled)
 

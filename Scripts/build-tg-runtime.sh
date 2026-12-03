@@ -7,6 +7,10 @@ fi
 output="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 cd "$(dirname "$0")/.."
 
+source Scripts/component-versions.sh
+tg_version="${KONTUR_TG_VERSION:-$TG_VERSION}"
+[[ "$tg_version" =~ ^v[0-9]+(\.[0-9]+)+$ ]]
+
 python_archive='cpython-3.12.16%2B20261124-aarch64-apple-darwin-install_only_stripped.tar.gz'
 python_url="https://github.com/astral-sh/python-build-standalone/releases/download/20261124/$python_archive"
 work="$(mktemp -d /tmp/kontur-tg-build.XXXXXX)"
@@ -37,7 +41,7 @@ else
         -r Scripts/tg-requirements.txt
 fi
 copy_verified Vendor/tg-wheel-content.sha256 "$wheels" "$stage/Modules"
-copy_verified Vendor/tg-ws-proxy-v1.12.0.sha256 Vendor/tg-ws-proxy-v1.12.0 "$stage/Modules"
+copy_verified Vendor/tg-ws-proxy-$tg_version.sha256 Vendor/tg-ws-proxy-$tg_version "$stage/Modules"
 mv "$stage/Modules/LICENSE" "$stage/Notices/Flowseal-TG-WS-Proxy.txt"
 copy_verified Vendor/tg-http2.sha256 Vendor/tg-http2 "$stage/Modules"
 for package in h2 hpack hyperframe; do

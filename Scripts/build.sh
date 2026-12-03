@@ -2,8 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-zapret_version=v72.13
-tg_version=v1.12.0
+source Scripts/component-versions.sh
+zapret_version="${KONTUR_ZAPRET_VERSION:-$ZAPRET_VERSION}"
+tg_version="${KONTUR_TG_VERSION:-$TG_VERSION}"
+[[ "$zapret_version" =~ ^v[0-9]+(\.[0-9]+)+$ && "$tg_version" =~ ^v[0-9]+(\.[0-9]+)+$ ]]
 work="$(mktemp -d /tmp/kontur-build.XXXXXX)"
 trap 'rm -rf "$work"' EXIT
 if (( $# != 0 )); then
@@ -11,10 +13,10 @@ if (( $# != 0 )); then
     exit 64
 fi
 
-# These are the files needed by the upstream macOS tpws target, fetched from v72.13.
-(cd Vendor/zapret-v72.13 && shasum -a 256 -c ../zapret-v72.13.sha256 >/dev/null)
+# These are the files needed by the upstream macOS tpws target, from the pinned upstream tag.
+(cd Vendor/zapret-$zapret_version && shasum -a 256 -c ../zapret-$zapret_version.sha256 >/dev/null)
 zapret="$work/zapret"
-ditto Vendor/zapret-v72.13 "$zapret"
+ditto Vendor/zapret-$zapret_version "$zapret"
 patch -d "$zapret" -p1 < Scripts/tpws-macos-resolver-stack.patch
 make -C "$zapret/tpws" mac
 
@@ -24,6 +26,10 @@ exe="$stage/Contents/MacOS"
 res="$stage/Contents/Resources"
 mkdir -p "$exe" "$res/Licenses" dist
 cp Scripts/Info.plist "$stage/Contents"
+if [[ -n "${KONTUR_UPDATE_PUBLIC_KEY:-}" ]]; then
+    [[ "$KONTUR_UPDATE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{87}=$ ]]
+    /usr/libexec/PlistBuddy -c "Add :KonturUpdatePublicKey string $KONTUR_UPDATE_PUBLIC_KEY" "$stage/Contents/Info.plist"
+fi
 swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
     Sources/KonturLogo.swift Scripts/generate-icon.swift -o "$work/generate-icon"
 "$work/generate-icon" "$work/AppIcon.iconset"
@@ -37,7 +43,7 @@ cp LICENSE "$res/Licenses/Kontur.txt"
 cp THIRD_PARTY.md "$res/Licenses/THIRD_PARTY.md"
 printf '%s\n' "$zapret_version" > "$res/zapret.version"
 printf '%s\n' "$tg_version" > "$res/telegram.version"
-Scripts/build-tg-runtime.sh "$res/TG"
+KONTUR_TG_VERSION="$tg_version" Scripts/build-tg-runtime.sh "$res/TG"
 patch -d "$res/TG/Modules" -p1 < Scripts/tg-security.patch
 "$res/TG/Python/bin/python3.12" -I -B Scripts/test-tg-policy.py "$res/TG/Modules"
 clang -Wall -Wextra -mmacosx-version-min=13.0 -arch arm64 Scripts/tg-launch.c -o "$exe/EngineRunner"
@@ -63,6 +69,10 @@ swiftc -swift-version 6 -target arm64-apple-macosx13.0 -module-cache-path "$work
 helpers="$stage/Contents/Helpers"
 daemons="$stage/Contents/Library/LaunchDaemons"
 mkdir -p "$helpers" "$daemons"
+swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
+    Sources/L10n.swift Sources/AppInstallation.swift Sources/UpdateFeed.swift Sources/UpdateProcess.swift \
+    Scripts/update-installer.swift -o "$helpers/KonturUpdater"
+codesign --force --sign - "$helpers/KonturUpdater"
 swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
     NetworkHelper/Protocol.swift NetworkHelper/Client.swift -o "$helpers/KonturNetworkClient"
 swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
@@ -94,6 +104,9 @@ codesign --verify --deep --strict "$stage"
 swiftc -swift-version 6 -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
     Sources/L10n.swift Sources/AppInstallation.swift Scripts/test-app-installation.swift -o "$work/test-app-installation"
 "$work/test-app-installation" "$stage"
+swiftc -swift-version 6 -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
+    Sources/L10n.swift Sources/UpdateFeed.swift Sources/UpdateProcess.swift Scripts/test-update-feed.swift -o "$work/test-update-feed"
+"$work/test-update-feed"
 python3 Scripts/smoke-proxies.py "$stage"
 if [[ -e "dist/$result.app" ]]; then
     mv "dist/$result.app" "$work/old.app"

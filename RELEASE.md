@@ -25,3 +25,35 @@ During `Scripts/build.sh` and release verification, Kontur executes:
 | Active Spaces | Auxiliary windows (`Auto-Repair`, `Zapret Setup`, `Settings`) request `.moveToActiveSpace` before app activation. Verified with the DMG copy that Auto-Repair, left open on Desktop 2, appears on Desktop 1 when reopened from its menu there. |
 | DMG integrity | Packaging verifies the image checksum and the strict nested signature of `Kontur.app` on the mounted image before writing the release file. |
 | Distribution gate | Ad hoc DMG releases require **System Settings → Privacy & Security → Open Anyway** on other Macs unless notarized with an Apple Developer ID certificate. |
+
+## Automatic updates
+
+The installed app checks the latest stable release in `Yonswi/kontur` at startup
+and every 24 hours while automatic updates are enabled. Settings also supports a
+manual check and install. The release description appears in the menu bar popover
+after a successful restart.
+
+Build with `KONTUR_UPDATE_PUBLIC_KEY` set to the publisher's base64-encoded
+65-byte P-256 X9.63 **public** key. Keep the same public key in successive
+releases. The first update-capable version must be installed via the DMG.
+
+1. Bump both the marketing version and the integer build number.
+2. Run `Scripts/package-update.sh dist/Kontur.app release-notes.md update-assets`.
+3. Have the publisher's signer sign the exact `Kontur-update.json` bytes using
+   ECDSA P-256 with SHA-256 and write the DER signature as `Kontur-update.sig`.
+4. Attach the ZIP, JSON and signature to the same stable GitHub release. The
+   tag must equal `v<marketing version>`. Use the same UTF-8 bytes for the
+   release body, including trailing newlines. Verify against the GitHub API
+   `body` field before making the release latest.
+
+The candidate workflow reuses the Python runtime and wheels from the
+checksum-verified 0.6.5 DMG. For the same local build inputs, set
+`KONTUR_TG_PYTHON_ROOT` and `KONTUR_TG_WHEEL_TREE` to that app's
+`Contents/Resources/TG/Python` and `Contents/Resources/TG/Modules`.
+The build checks both trees against the vendor manifests.
+
+The scheduled GitHub Actions workflow checks the upstream releases for Zapret
+and TG WS Proxy and runs the normal macOS build against newer candidates.
+Review the candidate source changes and patch results before promoting its
+vendor files and checksums, updating `Scripts/component-versions.sh` and the
+third-party notices, and signing a Kontur release.

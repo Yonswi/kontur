@@ -1,0 +1,115 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class UpdateController: ObservableObject {
+    static let automaticKey = "updates.automatic"
+    static var savedNotesKey: String {
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        return "updates.releaseNotes." + build
+    }
+    private static let attemptedBuildKey = "updates.lastAttemptedBuild"
+    @Published private(set) var release: UpdateRelease?
+    @Published private(set) var busy = false
+    @Published private(set) var message: String?
+
+    private var schedule: Task<Void, Never>?
+    private let handoff: (URL) -> Bool
+
+    init(handoff: @escaping (URL) -> Bool) {
+        self.handoff = handoff
+    }
+
+    func startSchedule() {
+        schedule = Task { [weak self] in
+            while !Task.isCancelled {
+                if UserDefaults.standard.object(forKey: Self.automaticKey) as? Bool ?? true {
+                    await self?.check(installAutomatically: true)
+                }
+                try? await Task.sleep(for: .seconds(86_400))
+            }
+        }
+    }
+
+    func check(installAutomatically: Bool = false) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        message = nil
+        release = nil
+        do {
+            guard let raw = Bundle.main.object(forInfoDictionaryKey: "KonturUpdatePublicKey") as? String,
+                  let publicKey = Data(base64Encoded: raw), !publicKey.isEmpty else { throw UpdateError.unavailable }
+            let build = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+            release = try await UpdateRelease.latest(after: build, installedVersion: version, publicKey: publicKey)
+            if let release {
+                if installAutomatically, UserDefaults.standard.object(forKey: Self.automaticKey) as? Bool ?? true,
+                   NetworkAccess.isInstalled,
+                   release.manifest.build > UserDefaults.standard.integer(forKey: Self.attemptedBuildKey) {
+                    try await prepare(release, automatic: true)
+                }
+            } else {
+                message = L10n.text("Kontur is up to date.", "У тебя последняя версия Kontur.")
+            }
+        } catch { message = error.localizedDescription }
+    }
+
+    func installationCancelled() {
+        message = UpdateError.installationFailed.localizedDescription
+    }
+
+    func install() async {
+        guard !busy, let release else { return }
+        busy = true
+        message = nil
+        defer { busy = false }
+        do { try await prepare(release) }
+        catch { message = error.localizedDescription }
+    }
+
+    private func prepare(_ release: UpdateRelease, automatic: Bool = false) async throws {
+        guard NetworkAccess.isInstalled else { throw UpdateError.installationRequired }
+        let destination = NetworkAccess.installationURL
+        let publicKey = Bundle.main.object(forInfoDictionaryKey: "KonturUpdatePublicKey") as? String
+        let directory = try await Task.detached(priority: .userInitiated) {
+            let (archive, response) = try await URLSession.shared.download(from: release.archive)
+            defer { try? FileManager.default.removeItem(at: archive) }
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError.invalidRelease }
+            try release.manifest.verifyArchive(archive)
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("kontur-update-" + UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            do {
+                try UpdateProcess.run("/usr/bin/ditto", ["-x", "-k", archive.path, directory.path])
+                let source = directory.appendingPathComponent("Kontur.app")
+                guard let bundle = Bundle(url: source),
+                      bundle.object(forInfoDictionaryKey: "KonturUpdatePublicKey") as? String == publicKey,
+                      bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == release.manifest.version,
+                      bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String == String(release.manifest.build),
+                      try AppInstallation.plan(source: source, destination: destination).action == .replace else {
+                    throw UpdateError.invalidRelease
+                }
+                let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/KonturUpdater")
+                try FileManager.default.copyItem(at: helper, to: directory.appendingPathComponent("KonturUpdater"))
+                try Data(release.notes.utf8).write(to: directory.appendingPathComponent("notes"))
+                return directory
+            } catch {
+                try? FileManager.default.removeItem(at: directory)
+                throw error
+            }
+        }.value
+        let preferences = UserDefaults.standard
+        if automatic, preferences.object(forKey: Self.automaticKey) as? Bool == false {
+            try? FileManager.default.removeItem(at: directory)
+            return
+        }
+        // A rolled-back build must not retry itself on every automatic launch.
+        preferences.set(max(release.manifest.build, preferences.integer(forKey: Self.attemptedBuildKey)),
+                        forKey: Self.attemptedBuildKey)
+        if !handoff(directory) {
+            try? FileManager.default.removeItem(at: directory)
+            throw UpdateError.installationFailed
+        }
+    }
+}

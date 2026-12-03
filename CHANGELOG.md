@@ -4,6 +4,11 @@
 
 ## English
 
+### 0.6.6 (2026-12-03)
+
+- Added update settings, automatic checks for signed Kontur releases, rollback on startup failure, and release notes in the menu bar.
+- Added scheduled upstream checks and candidate builds for Zapret and TG WS Proxy.
+
 ### 0.6.5 (2026-12-01)
 
 - Auto-Repair opens on its own screen from the Kontur menu bar, with diagnostics and repair progress kept there.
@@ -44,6 +49,11 @@
 ---
 
 ## Русский
+
+### 0.6.6 (2026-12-03)
+
+- Добавлены настройки обновлений, автопроверка подписанных релизов Kontur, откат при сбое запуска и экран «Что нового».
+- Добавлены проверки новых версий Zapret и TG WS Proxy и сборка кандидатов по расписанию.
 
 ### 0.6.5 (2026-12-01)
 

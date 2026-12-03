@@ -1,0 +1,51 @@
+name: Check proxy updates
+
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proxy-update-candidate
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 Scripts/check-upstream.py
+      - name: Build and verify candidate
+        if: hashFiles('candidate-versions') != ''
+        run: |
+          runtime_dmg="$RUNNER_TEMP/Kontur-0.6.5.dmg"
+          curl --proto '=https' --proto-redir '=https' -fLsS --max-time 120 \
+            https://github.com/Yonswi/kontur/releases/download/v0.6.5/Kontur-0.6.5.dmg -o "$runtime_dmg"
+          printf '%s  %s\n' 56c54839aac1baeb48206b578c6cd9a2977cb45c00aa84c7cee29ceac08f789b "$runtime_dmg" | shasum -a 256 -c
+          mount="$RUNNER_TEMP/kontur-runtime"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$runtime_dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          export KONTUR_TG_PYTHON_ROOT="$mount/Kontur.app/Contents/Resources/TG/Python"
+          export KONTUR_TG_WHEEL_TREE="$mount/Kontur.app/Contents/Resources/TG/Modules"
+          set -a
+          source candidate-versions
+          set +a
+          Scripts/build.sh
+          ditto -c -k --keepParent dist/Kontur.app Kontur-candidate.zip
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('candidate-versions') != ''
+        with:
+          name: kontur-proxy-candidate
+          path: |
+            Kontur-candidate.zip
+            candidate-versions
+            Vendor/zapret-v*/
+            Vendor/zapret-v*.sha256
+            Vendor/tg-ws-proxy-v*/
+            Vendor/tg-ws-proxy-v*.sha256

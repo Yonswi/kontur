@@ -37,11 +37,13 @@ enum AppInstallation {
         return Plan(action: .replace, source: incoming, destination: installed)
     }
 
-    static func install(source: URL, destination: URL, plan expected: Plan) throws {
+    @discardableResult
+    static func install(source: URL, destination: URL, plan expected: Plan,
+                        keepBackup: Bool = false) throws -> URL? {
         guard try plan(source: source, destination: destination) == expected else {
             throw Failure(L10n.text("The copy in Applications changed. Open Zapret setup again.", "Копия в «Программах» изменилась. Открой настройку Zapret ещё раз."))
         }
-        guard expected.action != .openInstalled else { return }
+        guard expected.action != .openInstalled else { return nil }
         let files = FileManager.default
         let staging = destination.deletingLastPathComponent().appendingPathComponent(".kontur-" + UUID().uuidString)
         try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -75,8 +77,23 @@ enum AppInstallation {
                     : L10n.text("The installed copy changed during the update. The displaced item was kept at ", "Установленная копия изменилась во время обновления. Перемещённый объект сохранён по адресу ") + copy.path
                 throw Failure(message)
             }
+            if keepBackup {
+                cleanStaging = false
+                return copy
+            }
             do { try files.trashItem(at: copy, resultingItemURL: nil) }
             catch { cleanStaging = false }
+        }
+        return nil
+    }
+
+    static func rollBack(destination: URL, backup: URL, plan expected: Plan) throws {
+        guard let installed = try identity(at: destination), installed.hash == expected.source.hash,
+              try identity(at: backup) == expected.destination else {
+            throw Failure(L10n.text("The app changed during rollback.", "Приложение изменилось во время отката."))
+        }
+        guard renameatx_np(AT_FDCWD, backup.path, AT_FDCWD, destination.path, UInt32(RENAME_SWAP)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 

@@ -37,7 +37,7 @@ documents = (
     ".gitattributes", ".gitignore", "LICENSE", "README.md", "PRIVACY.md", "RELEASE.md", "SECURITY.md",
     "TERMS.md", "THIRD_PARTY.md", "CHANGELOG.md", "PUBLISH.md",
 )
-public_trees = ("Sources", "Scripts", "NetworkHelper", "Vendor")
+public_trees = ("Sources", "Scripts", "NetworkHelper", "Vendor", ".github/workflows")
 cover = Path("docs/kontur-cover.png")
 excluded_directories = {"__pycache__", "build", "DerivedData", "dist", "xcuserdata"}
 excluded_suffixes = {

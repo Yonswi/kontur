@@ -39,6 +39,16 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var networkGuide: NSPanel?
     private var quitting = false
     private var launchInstalled: [String]?
+    private var pendingUpdate: (directory: URL, resume: [String])?
+    private lazy var updates = UpdateController { [weak self] directory in
+        guard let self, !quitting, pendingUpdate == nil else { return false }
+        let resume = engines.filter(\.requested).map {
+            $0.kind == .zapret ? Self.resumeZapret : Self.resumeTelegram
+        }
+        pendingUpdate = (directory, resume)
+        NSApp.terminate(nil)
+        return true
+    }
     private static let resumeZapret = "--setup-zapret"
     private static let resumeTelegram = "--resume-telegram"
 
@@ -66,6 +76,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         _ = repair
 
         let arguments = ProcessInfo.processInfo.arguments
+        let resumingUpdate = arguments.contains("--resume-update")
         let resumingSetup = NetworkAccess.isInstalled && arguments.contains(Self.resumeZapret)
         Task { @MainActor in
             var canStartZapret = true
@@ -78,10 +89,13 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard !quitting else { return }
             for engine in engines {
                 if engine.kind == .zapret && !canStartZapret { continue }
-                if engine.autostart || (resumingSetup && (engine.kind == .zapret || arguments.contains(Self.resumeTelegram))) {
+                if (!resumingUpdate && engine.autostart) || (engine.kind == .zapret && resumingSetup) ||
+                    (engine.kind == .telegram && arguments.contains(Self.resumeTelegram)) {
                     engine.start()
                 }
             }
+            finishUpdate(arguments)
+            updates.startSchedule()
         }
     }
 
@@ -90,8 +104,42 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.performClose(nil)
         } else {
             repair.resetDismissedConfirmation()
-            showDashboard()
+            if let notes = UserDefaults.standard.string(forKey: UpdateController.savedNotesKey) {
+                showReleaseNotes(notes)
+            } else {
+                showDashboard()
+            }
         }
+    }
+
+    private func finishUpdate(_ arguments: [String]) {
+        guard let index = arguments.firstIndex(of: "--finish-update"),
+              arguments.indices.contains(index + 1), NetworkAccess.isInstalled else { return }
+        let directory = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
+        guard UpdateProcess.isStagingDirectory(directory),
+              let notes = try? String(contentsOf: directory.appendingPathComponent("notes"), encoding: .utf8) else { return }
+        UserDefaults.standard.set(notes, forKey: UpdateController.savedNotesKey)
+        do { try Data().write(to: directory.appendingPathComponent("ready"), options: .atomic) }
+        catch { UserDefaults.standard.removeObject(forKey: UpdateController.savedNotesKey) }
+    }
+
+    private func showReleaseNotes(_ notes: String) {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        showPopover(AnyView(VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.text("What’s New in Kontur", "Что нового в Kontur") + " " + version)
+                .font(.headline)
+            ScrollView {
+                Text((try? AttributedString(markdown: notes, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+                     ?? AttributedString(notes))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Button(L10n.text("Done", "Готово")) { [weak self] in
+                UserDefaults.standard.removeObject(forKey: UpdateController.savedNotesKey)
+                self?.showDashboard()
+            }
+        }.padding(16).frame(width: 420, height: 330)))
+        if popover.isShown { UserDefaults.standard.removeObject(forKey: UpdateController.savedNotesKey) }
     }
 
     private func showDashboard() {
@@ -313,6 +361,17 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         if instanceLock >= 0 { close(instanceLock) }
+        if let pendingUpdate {
+            let helper = Process()
+            helper.executableURL = pendingUpdate.directory.appendingPathComponent("KonturUpdater")
+            helper.arguments = [String(getpid()), pendingUpdate.directory.path, "--resume-update"] + pendingUpdate.resume
+            do { try helper.run() }
+            catch {
+                try? FileManager.default.removeItem(at: pendingUpdate.directory)
+                NSAlert(error: error).runModal()
+            }
+            return
+        }
         guard let launchInstalled else { return }
         let open = Process()
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -333,11 +392,18 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func showSettings(tab: Int) {
         let availableHeight = status.button?.window?.screen?.visibleFrame.height ?? 550
         showPopover(AnyView(SettingsView(
-            engines: engines, initialTab: tab, back: { [weak self] in self?.showDashboard() },
+            engines: engines, updates: updates, initialTab: tab, back: { [weak self] in self?.showDashboard() },
             openTelegram: openTelegram, copyTelegramLink: copyTelegramLink, copySOCKSAddress: copySOCKSAddress,
             openRepair: { [weak self] in self?.showRepair(autoStart: false, fromSettings: true) }
         )
         .frame(width: 420, height: min(475, max(260, availableHeight - 36)))))
+    }
+
+    private func cancelPendingUpdate() {
+        guard let pendingUpdate else { return }
+        try? FileManager.default.removeItem(at: pendingUpdate.directory)
+        self.pendingUpdate = nil
+        updates.installationCancelled()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -346,7 +412,6 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard needsOrphanRestore || engines.contains(where: \.busy) else { return .terminateNow }
         guard !quitting else { return .terminateLater }
         quitting = true
-        for engine in engines { engine.stop() }
         Task { @MainActor in
             if needsOrphanRestore {
                 do {
@@ -356,12 +421,14 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 } catch {
                     quitting = false
                     launchInstalled = nil
+                    cancelPendingUpdate()
                     sender.reply(toApplicationShouldTerminate: false)
                     NSApp.activate(ignoringOtherApps: true)
                     NSAlert(error: error).runModal()
                     return
                 }
             }
+            for engine in engines { engine.stop() }
             let deadline = ContinuousClock.now + .seconds(15)
             while engines.contains(where: \.busy) && ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(50))
@@ -369,6 +436,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard !engines.contains(where: \.busy) else {
                 quitting = false
                 launchInstalled = nil
+                cancelPendingUpdate()
                 sender.reply(toApplicationShouldTerminate: false)
                 let alert = NSAlert()
                 alert.messageText = L10n.text("A network component is still stopping", "Сетевой компонент ещё останавливается")
@@ -1335,7 +1403,7 @@ struct NetworkGuide: View {
         Task {
             defer { setup.working = false }
             do {
-                try await Task.detached {
+                _ = try await Task.detached {
                     try AppInstallation.install(source: source, destination: destination, plan: plan)
                 }.value
                 install()
@@ -1375,6 +1443,8 @@ final class LoginState: ObservableObject {
 
 struct SettingsView: View {
     let engines: [Engine]
+    @ObservedObject var updates: UpdateController
+    @AppStorage(UpdateController.automaticKey) private var automaticUpdates = true
     @StateObject private var router: SettingsRouter
     let back: () -> Void
     let openTelegram: () -> Void
@@ -1385,10 +1455,11 @@ struct SettingsView: View {
     @StateObject private var login = LoginState()
     @AppStorage(CheckInterval.key) private var checkInterval = CheckInterval.balanced.rawValue
 
-    init(engines: [Engine], initialTab: Int, back: @escaping () -> Void,
+    init(engines: [Engine], updates: UpdateController, initialTab: Int, back: @escaping () -> Void,
          openTelegram: @escaping () -> Void, copyTelegramLink: @escaping () -> Void,
          copySOCKSAddress: @escaping () -> Void, openRepair: @escaping () -> Void) {
         self.engines = engines
+        self.updates = updates
         _router = StateObject(wrappedValue: SettingsRouter(tab: initialTab))
         self.back = back
         self.openTelegram = openTelegram
@@ -1437,6 +1508,23 @@ struct SettingsView: View {
                             Button(L10n.text("Open Login Items Settings", "Открыть настройки объектов входа")) { SMAppService.openSystemSettingsLoginItems() }
                         }
                         if let message = login.error { Text(message).foregroundStyle(.red) }
+                    }
+                    Section(L10n.text("Updates", "Обновления")) {
+                        Toggle(L10n.text("Install updates automatically", "Устанавливать обновления автоматически"),
+                               isOn: $automaticUpdates)
+                        Button(L10n.text("Check for Updates", "Проверить обновления")) {
+                            Task { await updates.check() }
+                        }
+                        .disabled(updates.busy)
+                        if let release = updates.release {
+                            Text(L10n.text("Available version", "Доступна версия") + " " + release.manifest.version)
+                            Button(L10n.text("Update", "Обновить")) {
+                                Task { await updates.install() }
+                            }
+                            .disabled(updates.busy)
+                        }
+                        if updates.busy { ProgressView().controlSize(.small) }
+                        if let message = updates.message { Text(message).font(.caption) }
                     }
                     Section(L10n.text("Zapret Network Access", "Сетевой доступ Zapret")) {
                         if login.usingDirectMode {
