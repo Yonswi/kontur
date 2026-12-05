@@ -11,11 +11,19 @@ struct UpdateManifest: Codable, Equatable, Sendable {
         let key = try P256.Signing.PublicKey(x963Representation: publicKey)
         let signature = try P256.Signing.ECDSASignature(derRepresentation: signature)
         guard key.isValidSignature(signature, for: data) else { throw UpdateError.invalidRelease }
-        let manifest = try JSONDecoder().decode(Self.self, from: data)
-        guard manifest.build > 0, tag == "v" + manifest.version,
-              manifest.version.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil,
-              manifest.archiveSHA256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+        let manifest = try decode(data)
+        guard tag == "v" + manifest.version,
               manifest.notesSHA256 == hex(SHA256.hash(data: Data(notes.utf8))) else {
+            throw UpdateError.invalidRelease
+        }
+        return manifest
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        let manifest = try JSONDecoder().decode(Self.self, from: data)
+        guard manifest.build > 0,
+              manifest.version.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil,
+              manifest.archiveSHA256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else {
             throw UpdateError.invalidRelease
         }
         return manifest
@@ -51,28 +59,22 @@ struct UpdateRelease: Sendable {
     let manifest: UpdateManifest
     let notes: String
     private static let repository = "https://github.com/Yonswi/kontur/releases/download/"
-    private static let latest = URL(string: "https://api.github.com/repos/Yonswi/kontur/releases/latest")!
-
-    private struct Release: Decodable {
-        let tag_name: String
-        let body: String?
-    }
+    private static let latestManifest = URL(string: "https://github.com/Yonswi/kontur/releases/latest/download/Kontur-update.json")!
 
     var archive: URL { Self.asset(tag: "v" + manifest.version, name: "Kontur-update.zip") }
 
     static func latest(after build: Int, installedVersion: String, publicKey: Data) async throws -> Self? {
-        let release = try JSONDecoder().decode(Release.self, from: await data(latest, limit: 256_000))
-        guard release.tag_name.range(of: #"^v[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil else {
-            throw UpdateError.invalidRelease
-        }
-        let version = String(release.tag_name.dropFirst())
-        if version.compare(installedVersion, options: .numeric) != .orderedDescending { return nil }
-        let notes = release.body ?? ""
-        async let manifest = data(asset(tag: release.tag_name, name: "Kontur-update.json"), limit: 4096)
-        async let signature = data(asset(tag: release.tag_name, name: "Kontur-update.sig"), limit: 256)
-        let verified = try await UpdateManifest.verify(manifest, signature: signature,
-                                                      publicKey: publicKey, tag: release.tag_name, notes: notes)
-        guard verified.build > build else { return nil }
+        let payload = try await data(latestManifest, limit: 4096)
+        let candidate = try UpdateManifest.decode(payload)
+        guard candidate.build > build,
+              candidate.version.compare(installedVersion, options: .numeric) == .orderedDescending else { return nil }
+
+        let tag = "v" + candidate.version
+        async let notesData = data(asset(tag: tag, name: "Kontur-update-notes.md"), limit: 256_000)
+        async let signature = data(asset(tag: tag, name: "Kontur-update.sig"), limit: 256)
+        guard let notes = String(data: try await notesData, encoding: .utf8) else { throw UpdateError.invalidRelease }
+        let verified = try await UpdateManifest.verify(payload, signature: signature,
+                                                      publicKey: publicKey, tag: tag, notes: notes)
         return Self(manifest: verified, notes: notes)
     }
 

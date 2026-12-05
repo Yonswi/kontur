@@ -174,10 +174,11 @@ jobs:
             echo "A release already exists for $tag. Verify its draft assets before publishing." >&2
             exit 1
           fi
+          cp notes.md Kontur-update-notes.md
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Kontur $VERSION" --notes-file notes.md \
             "Kontur-$VERSION.dmg" "Kontur-$VERSION-source.zip" "Kontur-$VERSION.sha256" \
-            Kontur-update.zip Kontur-update.json Kontur-update.sig
+            Kontur-update.zip Kontur-update.json Kontur-update.sig Kontur-update-notes.md
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body | \
             python3 -c 'import json,pathlib,sys; assert json.load(sys.stdin)["body"].encode() == pathlib.Path("notes.md").read_bytes()'
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest

@@ -50,8 +50,9 @@ update-capable version must be installed via the DMG.
    commit SHA), and `signature` (the base64 DER signature). Push it with the
    subject `Publish signed Kontur <version>`. CI verifies the manifest and
    checksums before publishing over GitHub Releases.
-4. Verify the public release and update assets. The release description must
-   match the UTF-8 bytes authenticated by the manifest.
+4. Verify the public release and update assets. The release description and the published
+   `Kontur-update-notes.md` asset must match the UTF-8 bytes authenticated by
+   the manifest. The app reads release assets directly from GitHub Releases.
 
 The signer keeps the raw P-256 key inside Secure Enclave. The local Keychain
 stores only a device-bound encrypted reference. The signing machine is
