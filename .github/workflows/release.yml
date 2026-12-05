@@ -14,7 +14,9 @@ concurrency:
 jobs:
   build:
     if: github.repository == 'Yonswi/kontur' && startsWith(github.event.head_commit.message, 'Release Kontur ')
-    runs-on: macos-15
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.value }}
@@ -43,6 +45,7 @@ jobs:
           trap 'hdiutil detach "$mount"' EXIT
           export KONTUR_TG_PYTHON_ROOT="$mount/Kontur.app/Contents/Resources/TG/Python"
           export KONTUR_TG_WHEEL_TREE="$mount/Kontur.app/Contents/Resources/TG/Modules"
+          swiftc --version
           Scripts/build.sh
           mkdir release
           Scripts/package-dmg.sh dist/Kontur.app "$PWD/release/Kontur-$VERSION.dmg"
