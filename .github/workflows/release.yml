@@ -101,13 +101,23 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           shasum -a 256 -c "Kontur-$VERSION.sha256"
           tag="v$VERSION"
-          ref="repos/$GITHUB_REPOSITORY/git/ref/tags/$tag"
-          target="$(gh api "$ref" --jq .object.sha 2>/dev/null || true)"
-          if [[ -z "$target" ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
-            target="$(gh api "$ref" --jq .object.sha)"
+          ref="refs/tags/$tag"
+          remote="https://github.com/$GITHUB_REPOSITORY.git"
+          if row="$(git ls-remote --exit-code --refs "$remote" "$ref")"; then
+            target="${row%%$'\t'*}"
+          else
+            rc=$?
+            if [[ "$rc" != 2 ]]; then
+              echo "Could not check the release tag (git exit $rc)." >&2
+              exit "$rc"
+            fi
+            target="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="$ref" -f sha="$GITHUB_SHA" --jq .object.sha)"
           fi
-          [[ "$target" == "$GITHUB_SHA" ]]
+          if [[ "$target" != "$GITHUB_SHA" ]]; then
+            echo "Ref $ref does not point to the source used to build this release." >&2
+            exit 1
+          fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Kontur $VERSION" --notes-file notes.md \
             "Kontur-$VERSION.dmg" "Kontur-$VERSION-source.zip" "Kontur-$VERSION.sha256"

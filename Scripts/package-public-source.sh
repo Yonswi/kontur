@@ -41,7 +41,7 @@ public_trees = ("Sources", "Scripts", "NetworkHelper", "Vendor", ".github/workfl
 cover = Path("docs/kontur-cover.png")
 excluded_directories = {"__pycache__", "build", "DerivedData", "dist", "xcuserdata", "secrets", "credentials"}
 excluded_suffixes = {
-    ".app", ".a", ".cer", ".dmg", ".dylib", ".jks", ".kdbx", ".key", ".keystore", ".log",
+    ".app", ".a", ".cer", ".dmg", ".dylib", ".env", ".jks", ".kdbx", ".key", ".keystore", ".log",
     ".mobileprovision", ".o", ".p8", ".p12", ".pem", ".pfx", ".pkcs12", ".provisionprofile",
     ".pyc", ".xcuserstate", ".zip",
 }

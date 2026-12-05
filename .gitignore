@@ -38,6 +38,7 @@ __pycache__/
 # Secrets, signing identities & certificates
 .env
 .env.*
+*.env
 .envrc
 .direnv/
 .netrc
