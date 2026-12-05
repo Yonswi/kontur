@@ -1124,6 +1124,7 @@ final class RepairCoordinator: ObservableObject {
     private var quickCheckTask: Task<Void, Never>?
     private var repairTask: Task<Void, Never>?
     private var dismissedSignature: String?
+    private var lastEvaluatedSignature: String?
 
 #if AUTO_REPAIR_TEST
     var inspectForTest: (() -> RepairReport)?
@@ -1331,6 +1332,7 @@ final class RepairCoordinator: ObservableObject {
 
         guard let currentSig else {
             dismissedSignature = nil
+            lastEvaluatedSignature = nil
             dismissedJustNow = false
             quickProposal = nil
             hasActiveProblem = false
@@ -1342,14 +1344,19 @@ final class RepairCoordinator: ObservableObject {
             quickProposal = nil
             return
         }
+        if currentSig == lastEvaluatedSignature && quickProposal != nil {
+            return
+        }
 
         let quickReport = await scan(includeInternetCheck: false)
         guard !Task.isCancelled else { return }
         if quickReport.isHealthy {
+            lastEvaluatedSignature = nil
             quickProposal = nil
             hasActiveProblem = false
             return
         }
+        lastEvaluatedSignature = currentSig
         quickProposal = QuickRepairProposal(
             signature: currentSig,
             headline: quickReport.summaryHeadline,
@@ -1591,7 +1598,7 @@ final class RepairCoordinator: ObservableObject {
             do {
                 try await Task.detached(priority: .userInitiated) {
                     SystemSOCKS.resetAuthorization()
-                    try SystemSOCKS.forceResetStaleBackup()
+                    try SystemSOCKS.forceResetStaleBackup(allowInteraction: true)
                 }.value
                 zapret?.appendRepairNote(L10n.text("Cleared corrupted proxy backup", "Очищена повреждённая резервная копия прокси"))
                 return .succeeded(L10n.text("Backup cleaned and route reset", "Запись очищена, маршрут сброшен"))
@@ -1601,7 +1608,7 @@ final class RepairCoordinator: ObservableObject {
 
         case .restoreStaleBackup:
             guard let zapret else { return .skipped("") }
-            guard await zapret.restoreNetworkForRepair(waitForSupervisor: true) else {
+            guard await zapret.restoreNetworkForRepair(waitForSupervisor: true, allowInteraction: true) else {
                 return .failed(Task.isCancelled ? L10n.text("Canceled", "Отменено") : zapret.state.label)
             }
             zapret.appendRepairNote(L10n.text("Restored macOS network route", "Восстановлен сетевой маршрут macOS"))
@@ -1612,7 +1619,7 @@ final class RepairCoordinator: ObservableObject {
             do {
                 try await Task.detached(priority: .userInitiated) {
                     SystemSOCKS.resetAuthorization()
-                    try SystemSOCKS.clearConflictingProxies()
+                    try SystemSOCKS.clearConflictingProxies(allowInteraction: true)
                 }.value
                 zapret?.appendRepairNote(L10n.text("Cleared conflicting proxy (\(summary))", "Отключён мешающий прокси (\(summary))"))
                 return .succeeded(L10n.text("System proxies cleared", "Системные прокси отключены"))
@@ -1668,12 +1675,13 @@ final class RepairCoordinator: ObservableObject {
                 guard other.kind != kind else { return nil }
                 return UInt16(other.port)
             })
-            let actualPort: UInt16
-            if !blocked.contains(newPort) && Engine.isPortAvailable(newPort) {
-                actualPort = newPort
-            } else if let fresh = Engine.findAvailablePort(for: kind, avoiding: blocked) {
-                actualPort = fresh
-            } else {
+            let actualPort: UInt16? = await Task.detached(priority: .utility) {
+                if !blocked.contains(newPort) && Engine.isPortAvailable(newPort) {
+                    return newPort
+                }
+                return Engine.findAvailablePort(for: kind, avoiding: blocked)
+            }.value
+            guard let actualPort else {
                 return .failed(L10n.text("No free ports left in range", "Не осталось свободных портов"))
             }
             engine.port = String(actualPort)
@@ -1776,7 +1784,7 @@ final class RepairCoordinator: ObservableObject {
         }
         engine.clearFailureState()
         engine.appendRepairNote(L10n.text("Restarting and verifying…", "Перезапуск и проверка…"))
-        engine.start(openTelegram: openTelegram)
+        engine.start(openTelegram: openTelegram, allowNetworkInteraction: engine.kind == .zapret)
 
         let waitDuration: Duration = engine.kind == .zapret ? .seconds(50) : .seconds(15)
         let deadline = ContinuousClock.now + waitDuration

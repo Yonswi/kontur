@@ -222,7 +222,66 @@ enum SystemSOCKS {
         return nil
     }
 
-    static func clearConflictingProxies() throws {
+    final class ProxyRouteObserver: @unchecked Sendable {
+        private var store: SCDynamicStore?
+        private let queue = DispatchQueue(label: "local.kontur.proxy-observer", qos: .utility)
+        private let queueKey = DispatchSpecificKey<UInt8>()
+        private let lock = NSLock()
+        private var handler: (@Sendable () -> Void)?
+
+        init(onChange: @escaping @Sendable () -> Void) {
+            self.handler = onChange
+            queue.setSpecific(key: queueKey, value: 1)
+            var context = SCDynamicStoreContext(
+                version: 0,
+                info: Unmanaged.passUnretained(self).toOpaque(),
+                retain: nil,
+                release: nil,
+                copyDescription: nil
+            )
+            let store = SCDynamicStoreCreate(nil, "KonturProxyObserver" as CFString, { _, _, info in
+                guard let info else { return }
+                let observer = Unmanaged<ProxyRouteObserver>.fromOpaque(info).takeUnretainedValue()
+                observer.fire()
+            }, &context)
+            self.store = store
+            if let store {
+                let keys = [
+                    "State:/Network/Global/Proxies",
+                    "State:/Network/Global/IPv4",
+                    "State:/Network/Global/IPv6",
+                ] as CFArray
+                SCDynamicStoreSetNotificationKeys(store, keys, nil)
+                SCDynamicStoreSetDispatchQueue(store, queue)
+            }
+        }
+
+        private func fire() {
+            lock.lock()
+            let callback = handler
+            lock.unlock()
+            callback?()
+        }
+
+        func invalidate() {
+            lock.lock()
+            handler = nil
+            lock.unlock()
+            if let store {
+                SCDynamicStoreSetNotificationKeys(store, nil, nil)
+                SCDynamicStoreSetDispatchQueue(store, nil)
+            }
+            if DispatchQueue.getSpecific(key: queueKey) == nil {
+                queue.sync {}
+            }
+        }
+
+        deinit {
+            invalidate()
+        }
+    }
+
+    static func clearConflictingProxies(allowInteraction: Bool = false) throws {
         let services = primaryNetworkServiceIDs()
         guard !services.isEmpty else {
             throw Failure("No active macOS network service", "Нет активной сетевой службы macOS")
@@ -233,7 +292,7 @@ enum SystemSOCKS {
         let proxyFlags = [enabled, "HTTPEnable", "HTTPSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
         let proxyValueKeys = [host, portKey, "HTTPProxy", "HTTPPort", "HTTPSProxy", "HTTPSPort", "ProxyAutoConfigURLString"]
         for service in services {
-            try update(service) { settings in
+            try update(service, allowInteraction: allowInteraction) { settings in
                 let dirty = proxyFlags.contains { (settings[$0] as? NSNumber)?.boolValue == true }
                     || proxyValueKeys.contains { settings[$0] != nil }
                 guard dirty else { return false }
@@ -248,10 +307,10 @@ enum SystemSOCKS {
         }
     }
 
-    static func forceResetStaleBackup() throws {
+    static func forceResetStaleBackup(allowInteraction: Bool = false) throws {
         if case .valid = backupStatus {
             do {
-                try restore()
+                try restore(allowInteraction: allowInteraction)
                 return
             } catch let error as Failure {
                 let canceled = Failure("Authorization was canceled", "Авторизация отменена").errorDescription
@@ -259,7 +318,7 @@ enum SystemSOCKS {
             }
         }
         for service in primaryNetworkServiceIDs() {
-            try update(service, allowRemovedService: true) { settings in
+            try update(service, allowRemovedService: true, allowInteraction: allowInteraction) { settings in
                 guard (settings[enabled] as? NSNumber)?.boolValue == true,
                       settings[host] as? String == "127.0.0.1" else { return false }
                 for key in keys { settings[key] = nil }

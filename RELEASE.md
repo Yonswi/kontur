@@ -60,11 +60,11 @@ stores only a device-bound encrypted reference. The signing machine is
 required for future releases using this public key. GitHub only receives the
 public key and signatures.
 
-The candidate workflow reuses the Python runtime and wheels from the
-checksum-verified 0.6.5 DMG. For the same local build inputs, set
-`KONTUR_TG_PYTHON_ROOT` and `KONTUR_TG_WHEEL_TREE` to that app's
-`Contents/Resources/TG/Python` and `Contents/Resources/TG/Modules`.
-The build checks both trees against the vendor manifests.
+The release and candidate workflows download the pinned Python archive and
+cryptography wheel from their publishers. The unchanged wheels may be read
+from the checksum-verified 0.6.5 DMG. To reuse that cache locally, set
+`KONTUR_TG_WHEEL_TREE` to its `Contents/Resources/TG/Modules` directory.
+The build checks archive digests, individual files and both OpenSSL versions.
 
 The scheduled GitHub Actions workflow checks the upstream releases for Zapret
 and TG WS Proxy and runs the normal macOS build against newer candidates.

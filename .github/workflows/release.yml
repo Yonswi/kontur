@@ -47,7 +47,6 @@ jobs:
           mount="$RUNNER_TEMP/kontur-runtime"
           hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$runtime_dmg"
           trap 'hdiutil detach "$mount"' EXIT
-          export KONTUR_TG_PYTHON_ROOT="$mount/Kontur.app/Contents/Resources/TG/Python"
           export KONTUR_TG_WHEEL_TREE="$mount/Kontur.app/Contents/Resources/TG/Modules"
           # Verified upstream wheels already contain paths from an upstream CI worker’s home.
           # Build and package in a distinct home so the privacy scan identifies this build.

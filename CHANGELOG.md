@@ -4,6 +4,13 @@
 
 ## English
 
+### 0.6.12
+
+- Updated the bundled OpenSSL versions used by Python and cryptography, and removed/blocked unused XML/Expat and SQLite modules in the Telegram proxy runtime.
+- Hardened the Telegram proxy and updater: prevented TLS-to-HTTP fallback in Cloudflare worker connections, enforced HTTPS-only redirects, bounded handshake headers and splitter buffers, and isolated relay list fetches from system SOCKS5 proxies.
+- Fixed Auto-Repair interactive authorization in Direct Mode (Touch ID) and improved process teardown speed.
+- Reduced idle RAM, CPU, and battery usage: released menu bar UI resources when closed, replaced periodic Python probe launches with a native Swift MTProto check, switched Zapret route monitoring to event-driven macOS notifications, and trimmed idle Telegram proxy connection pools.
+
 ### 0.6.11
 
 - Removed the privileged network executables. Zapret uses standard macOS authorization for network changes.
@@ -73,6 +80,13 @@
 ---
 
 ## Русский
+
+### 0.6.12
+
+- Обновлены обе копии OpenSSL в Python и cryptography, а неиспользуемые модули XML/Expat и SQLite удалены и заблокированы в рантайме Telegram-прокси.
+- Усилена безопасность прокси и обновлений: закрыт откат с TLS на HTTP для CF-воркеров, запрещены редиректы на HTTP, ограничены буферы и заголовки WebSocket, а загрузка списка резервных узлов Telegram ограничена по размеру и изолирована от системного прокси.
+- Исправлено подтверждение через Touch ID в «Автопочинке» и ускорено завершение фоновых процессов.
+- Снижен расход памяти и нагрузки на систему: интерфейс освобождает ресурсы и анимации при закрытии меню, проверка Telegram DC2 переведена на нативный Swift без запуска Python каждую минуту, отслеживание маршрута Zapret переведено на системные события macOS вместо опроса раз в 3 секунды, сокращены фоновые пулы соединений.
 
 ### 0.6.11
 

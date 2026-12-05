@@ -173,13 +173,18 @@ enum KonturLogo {
         return image
     }
 
+    @MainActor private static var iconCache: [CGFloat: NSImage] = [:]
+
     @MainActor
     static func appIcon(size: CGFloat = 256) -> NSImage {
-        NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+        if let cached = iconCache[size] { return cached }
+        let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
             drawAppIcon(in: ctx, size: min(rect.width, rect.height))
             return true
         }
+        iconCache[size] = image
+        return image
     }
 
     nonisolated static func renderAppIconPNG(pixelSize: Int, to url: URL) throws {

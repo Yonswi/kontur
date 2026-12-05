@@ -47,7 +47,6 @@ cp THIRD_PARTY.md "$res/Licenses/THIRD_PARTY.md"
 printf '%s\n' "$zapret_version" > "$res/zapret.version"
 printf '%s\n' "$tg_version" > "$res/telegram.version"
 KONTUR_TG_VERSION="$tg_version" Scripts/build-tg-runtime.sh "$res/TG"
-patch -d "$res/TG/Modules" -p1 < Scripts/tg-security.patch
 "$res/TG/Python/bin/python3.12" -I -B Scripts/test-tg-policy.py "$res/TG/Modules"
 clang -Wall -Wextra -mmacosx-version-min=13.0 -arch arm64 Scripts/tg-launch.c -o "$exe/EngineRunner"
 swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" Sources/*.swift -o "$exe/Kontur"

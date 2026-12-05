@@ -347,14 +347,20 @@ final class Engine: ObservableObject, Identifiable {
                 if !checkImmediately {
                     let seconds = misses == 1 ? 5 : CheckInterval.saved.rawValue
                     let expectedPort = Int(port)
+                    let isZapret = kind == .zapret
                     let delay = Task<Void, Never> { [weak self] in
-                        if self?.kind == .zapret, let expectedPort {
-                            var remaining = seconds
-                            while remaining > 0 && !Task.isCancelled {
-                                let step = min(remaining, 3)
-                                _ = try? await Task.sleep(for: .seconds(step))
-                                remaining -= step
-                                if Task.isCancelled || !SystemSOCKS.isActive(port: expectedPort) { break }
+                        if isZapret, let expectedPort {
+                            let observer = SystemSOCKS.ProxyRouteObserver { [weak self] in
+                                if !SystemSOCKS.isActive(port: expectedPort) {
+                                    Task { @MainActor in self?.healthDelay?.cancel() }
+                                }
+                            }
+                            defer { observer.invalidate() }
+                            let active = await Task.detached(priority: .utility) {
+                                SystemSOCKS.isActive(port: expectedPort)
+                            }.value
+                            if active && !Task.isCancelled {
+                                _ = try? await Task.sleep(for: .seconds(seconds))
                             }
                         } else {
                             _ = try? await Task.sleep(for: .seconds(seconds))

@@ -1,9 +1,11 @@
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
+#include <sys/event.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -15,18 +17,42 @@ int main(int argc, char **argv) {
         pid_t watcher = fork();
         if (watcher < 0) return 70;
         if (watcher == 0) {
+            unsetenv("MENUBAR_TG_SECRET");
             char byte;
             ssize_t count;
             do {
                 count = read(STDIN_FILENO, &byte, 1);
             } while (count > 0 || (count < 0 && errno == EINTR));
             if (getppid() == engine) {
+                int kq = kqueue();
+                struct kevent ev;
+                int watching = 0;
+                if (kq >= 0) {
+                    EV_SET(&ev, (uintptr_t)engine, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+                    if (kevent(kq, &ev, 1, NULL, 0, NULL) == 0) watching = 1;
+                }
                 kill(engine, SIGTERM);
-                struct timespec grace = { .tv_sec = 2 };
-                while (nanosleep(&grace, &grace) < 0 && errno == EINTR) {}
+                if (watching) {
+                    struct timespec grace = { .tv_sec = 2, .tv_nsec = 0 };
+                    struct kevent out;
+                    int n;
+                    do {
+                        n = kevent(kq, NULL, 0, &out, 1, &grace);
+                    } while (n < 0 && errno == EINTR);
+                    close(kq);
+                } else {
+                    if (kq >= 0) close(kq);
+                    struct timespec grace = { .tv_sec = 2, .tv_nsec = 0 };
+                    while (nanosleep(&grace, &grace) < 0 && errno == EINTR) {}
+                }
                 if (getppid() == engine) kill(engine, SIGKILL);
             }
             _exit(0);
+        }
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (devnull != STDIN_FILENO) close(devnull);
         }
     }
     if (strcmp(argv[1], "--exec") == 0) {

@@ -311,7 +311,17 @@ actor NetworkLeaseTransport {
         job.standardOutput = output
         job.standardError = FileHandle.nullDevice
         job.terminationHandler = { _ in disconnected() }
-        try job.run()
+        do {
+            try job.run()
+        } catch {
+            try? input.fileHandleForReading.close()
+            try? input.fileHandleForWriting.close()
+            try? output.fileHandleForReading.close()
+            try? output.fileHandleForWriting.close()
+            throw error
+        }
+        try? input.fileHandleForReading.close()
+        try? output.fileHandleForWriting.close()
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         lease = (job, input.fileHandleForWriting, output.fileHandleForReading, port)
         do {

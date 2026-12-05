@@ -82,8 +82,15 @@ struct UpdateRelease: Sendable {
     }
 
     private static func data(_ url: URL, limit: Int) async throws -> Data {
-        let (bytes, response) = try await URLSession.shared.bytes(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError.invalidRelease }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: configuration, delegate: HTTPSOnlyRedirectDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (bytes, response) = try await session.bytes(from: url)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url?.scheme?.lowercased() == "https" else { throw UpdateError.invalidRelease }
         var result = Data()
         for try await byte in bytes {
             guard result.count < limit else { throw UpdateError.invalidRelease }

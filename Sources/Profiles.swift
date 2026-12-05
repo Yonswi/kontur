@@ -1,4 +1,8 @@
+import CommonCrypto
+import CryptoKit
+import Darwin
 import Foundation
+import Security
 
 struct ProxyProfile: Sendable {
     let englishName: String
@@ -38,7 +42,7 @@ struct ProxyProfile: Sendable {
     ]
     static let telegram = Self(englishName: "WebSocket · CF and TCP fallback", russianName: "WebSocket · резерв CF и TCP",
                                englishShortName: "WebSocket", russianShortName: "WebSocket",
-                               arguments: [])
+                               arguments: ["--pool-size", "2", "--buf-kb", "128"])
 }
 
 enum CheckInterval: Int, CaseIterable {
@@ -107,8 +111,243 @@ enum ProxyCheck {
     }
 
     nonisolated static func telegram(port: String, key: String, launcher: URL, resources: URL) async -> Result? {
-        await measure(port: port, launcher: launcher, resources: resources, site: "Telegram",
-                      label: "DC2", address: "", telegramKey: key)
+        guard !Task.isCancelled else { return nil }
+        guard let portNum = UInt16(port) else {
+            let message = "Telegram: " + L10n.text("the server did not respond", "сервер не ответил")
+            return Result(answered: 0, expected: 1, detail: message, unavailable: ["Telegram"],
+                          probes: [Probe(id: "Telegram", label: "DC2", ok: false, detail: message)])
+        }
+        let ok = await Task.detached(priority: .utility) {
+            nativeTelegramProbe(port: portNum, hexSecret: key)
+        }.value
+        guard !Task.isCancelled else { return nil }
+        if !ok {
+            let message = "Telegram: " + L10n.text("the server did not respond", "сервер не ответил")
+            return Result(answered: 0, expected: 1, detail: message, unavailable: ["Telegram"],
+                          probes: [Probe(id: "Telegram", label: "DC2", ok: false, detail: message)])
+        }
+        let okMessage = L10n.text("Telegram: reachable", "Telegram: доступен")
+        return Result(answered: 1, expected: 1, detail: okMessage, unavailable: [],
+                      probes: [Probe(id: "Telegram", label: "DC2", ok: true, detail: okMessage)])
+    }
+
+    private nonisolated static func nativeTelegramProbe(port: UInt16, hexSecret: String) -> Bool {
+        guard let secret = decodeHex(hexSecret), secret.count == 16 else { return false }
+        let reservedStarts: [[UInt8]] = [
+            [0x48, 0x45, 0x41, 0x44], [0x50, 0x4F, 0x53, 0x54],
+            [0x47, 0x45, 0x54, 0x20], [0xEE, 0xEE, 0xEE, 0xEE],
+            [0xDD, 0xDD, 0xDD, 0xDD], [0x16, 0x03, 0x01, 0x02],
+            [0x4F, 0x50, 0x54, 0x49],
+        ]
+        var header = [UInt8](repeating: 0, count: 64)
+        while true {
+            guard SecRandomCopyBytes(kSecRandomDefault, header.count, &header) == errSecSuccess else { return false }
+            let first4 = Array(header[0..<4])
+            let next4 = Array(header[4..<8])
+            if header[0] != 0xEF && !reservedStarts.contains(first4) && next4 != [0, 0, 0, 0] {
+                break
+            }
+        }
+        let keyIV = Array(header[8..<56])
+        let revKeyIV = Array(keyIV.reversed())
+        guard let outbound = makeAESCTR(keyIV: keyIV, secret: secret),
+              let inbound = makeAESCTR(keyIV: revKeyIV, secret: secret) else { return false }
+        defer {
+            CCCryptorRelease(outbound)
+            CCCryptorRelease(inbound)
+        }
+
+        var initPlain = [UInt8]()
+        initPlain.reserveCapacity(64)
+        initPlain.append(contentsOf: header[0..<56])
+        initPlain.append(contentsOf: [0xDD, 0xDD, 0xDD, 0xDD])
+        var dc2 = Int16(2).littleEndian
+        withUnsafeBytes(of: &dc2) { initPlain.append(contentsOf: $0) }
+        initPlain.append(contentsOf: header[62..<64])
+        guard let encryptedInit = aesCTRUpdate(outbound, data: initPlain) else { return false }
+
+        var nonce = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, nonce.count, &nonce) == errSecSuccess else { return false }
+        var ts = timespec()
+        clock_gettime(CLOCK_REALTIME, &ts)
+        let msgId = (((UInt64(ts.tv_sec) << 32) | ((UInt64(ts.tv_nsec) << 32) / 1_000_000_000)) & ~UInt64(3)).littleEndian
+        var authKeyId = UInt64(0).littleEndian
+        var msgLen = UInt32(20).littleEndian
+        var reqPQMulti = UInt32(0xBE7E8EF1).littleEndian
+        var payload = [UInt8]()
+        payload.reserveCapacity(40)
+        withUnsafeBytes(of: &authKeyId) { payload.append(contentsOf: $0) }
+        var msgIdCopy = msgId
+        withUnsafeBytes(of: &msgIdCopy) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &msgLen) { payload.append(contentsOf: $0) }
+        withUnsafeBytes(of: &reqPQMulti) { payload.append(contentsOf: $0) }
+        payload.append(contentsOf: nonce)
+
+        var frame = [UInt8]()
+        frame.reserveCapacity(4 + payload.count)
+        var payloadLen = UInt32(payload.count).littleEndian
+        withUnsafeBytes(of: &payloadLen) { frame.append(contentsOf: $0) }
+        frame.append(contentsOf: payload)
+        guard let encryptedFrame = aesCTRUpdate(outbound, data: frame) else { return false }
+
+        var wirePacket = [UInt8]()
+        wirePacket.reserveCapacity(64 + encryptedFrame.count)
+        wirePacket.append(contentsOf: header[0..<56])
+        wirePacket.append(contentsOf: encryptedInit[56..<64])
+        wirePacket.append(contentsOf: encryptedFrame)
+
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var noSIGPIPE: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSIGPIPE, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+
+        var addr = sockaddr_in(
+            sin_len: UInt8(MemoryLayout<sockaddr_in>.size),
+            sin_family: sa_family_t(AF_INET),
+            sin_port: port.bigEndian,
+            sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")),
+            sin_zero: (0, 0, 0, 0, 0, 0, 0, 0)
+        )
+        let deadline = ContinuousClock.now + .seconds(6)
+        let connectResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if connectResult != 0 {
+            guard errno == EINPROGRESS else { return false }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            var err: Int32 = 0
+            var errLen = socklen_t(MemoryLayout<Int32>.size)
+            guard poll(&pfd, 1, 2000) == 1,
+                  getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errLen) == 0,
+                  err == 0 else { return false }
+        }
+        guard writeAll(fd: fd, bytes: wirePacket, deadline: deadline),
+              let rawLen = readExact(fd: fd, count: 4, deadline: deadline),
+              let decLen = aesCTRUpdate(inbound, data: rawLen) else { return false }
+        let size = UInt32(decLen[0]) | (UInt32(decLen[1]) << 8) | (UInt32(decLen[2]) << 16) | (UInt32(decLen[3]) << 24)
+        guard size >= 40 && size <= 4096,
+              let rawBody = readExact(fd: fd, count: Int(size), deadline: deadline),
+              let response = aesCTRUpdate(inbound, data: rawBody) else { return false }
+        guard response[0..<8].allSatisfy({ $0 == 0 }) else { return false }
+        var expectedHeader = [UInt8]()
+        var resPQ = UInt32(0x05162463).littleEndian
+        withUnsafeBytes(of: &resPQ) { expectedHeader.append(contentsOf: $0) }
+        expectedHeader.append(contentsOf: nonce)
+        return Array(response[20..<40]) == expectedHeader
+    }
+
+    private nonisolated static func decodeHex(_ hex: String) -> [UInt8]? {
+        let bytes = Array(hex.utf8)
+        guard bytes.count % 2 == 0 else { return nil }
+        var out = [UInt8]()
+        out.reserveCapacity(bytes.count / 2)
+        func nibble(_ c: UInt8) -> UInt8? {
+            switch c {
+            case 48...57: return c - 48
+            case 65...70: return c - 55
+            case 97...102: return c - 87
+            default: return nil
+            }
+        }
+        for i in stride(from: 0, to: bytes.count, by: 2) {
+            guard let hi = nibble(bytes[i]), let lo = nibble(bytes[i + 1]) else { return nil }
+            out.append((hi << 4) | lo)
+        }
+        return out
+    }
+
+    private nonisolated static func makeAESCTR(keyIV: [UInt8], secret: [UInt8]) -> CCCryptorRef? {
+        var material = [UInt8]()
+        material.reserveCapacity(48)
+        material.append(contentsOf: keyIV[0..<32])
+        material.append(contentsOf: secret)
+        let key = Array(SHA256.hash(data: material))
+        let iv = Array(keyIV[32..<48])
+        var cryptor: CCCryptorRef?
+        let status = CCCryptorCreateWithMode(
+            CCOperation(kCCEncrypt),
+            CCMode(kCCModeCTR),
+            CCAlgorithm(kCCAlgorithmAES),
+            CCPadding(ccNoPadding),
+            iv,
+            key,
+            key.count,
+            nil,
+            0,
+            0,
+            CCModeOptions(kCCModeOptionCTR_BE),
+            &cryptor
+        )
+        return status == kCCSuccess ? cryptor : nil
+    }
+
+    private nonisolated static func aesCTRUpdate(_ cryptor: CCCryptorRef, data: [UInt8]) -> [UInt8]? {
+        var out = [UInt8](repeating: 0, count: data.count)
+        var moved = 0
+        let status = CCCryptorUpdate(cryptor, data, data.count, &out, out.count, &moved)
+        guard status == kCCSuccess, moved == data.count else { return nil }
+        return out
+    }
+
+    private nonisolated static func remainingMillis(_ deadline: ContinuousClock.Instant) -> Int32 {
+        let diff = ContinuousClock.now.duration(to: deadline)
+        let ms = diff.components.seconds * 1000 + diff.components.attoseconds / 1_000_000_000_000_000
+        return ms > 0 ? Int32(min(ms, 60_000)) : 0
+    }
+
+    private nonisolated static func writeAll(fd: Int32, bytes: [UInt8], deadline: ContinuousClock.Instant) -> Bool {
+        var offset = 0
+        while offset < bytes.count {
+            let ms = remainingMillis(deadline)
+            if ms <= 0 { return false }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let ready = poll(&pfd, 1, ms)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if ready == 0 { return false }
+            let sent = bytes.withUnsafeBytes { buf in
+                Darwin.send(fd, buf.baseAddress!.advanced(by: offset), bytes.count - offset, 0)
+            }
+            if sent < 0 {
+                if errno == EINTR || errno == EAGAIN { continue }
+                return false
+            }
+            if sent == 0 { return false }
+            offset += sent
+        }
+        return true
+    }
+
+    private nonisolated static func readExact(fd: Int32, count: Int, deadline: ContinuousClock.Instant) -> [UInt8]? {
+        var buffer = [UInt8](repeating: 0, count: count)
+        var received = 0
+        while received < count {
+            let ms = remainingMillis(deadline)
+            if ms <= 0 { return nil }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, ms)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if ready == 0 { return nil }
+            let n = buffer.withUnsafeMutableBytes { buf in
+                Darwin.recv(fd, buf.baseAddress!.advanced(by: received), count - received, 0)
+            }
+            if n < 0 {
+                if errno == EINTR || errno == EAGAIN { continue }
+                return nil
+            }
+            if n == 0 { return nil }
+            received += n
+        }
+        return buffer
     }
 
     private nonisolated static func measure(port: String, launcher: URL, resources: URL,
@@ -153,7 +392,14 @@ enum ProxyCheck {
             return failed(L10n.text("could not start the check", "не удалось запустить проверку"))
         }
         defer {
-            if test.isRunning { test.terminate() }
+            if test.isRunning {
+                test.terminate()
+                let pid = test.processIdentifier
+                Task.detached(priority: .utility) {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    if test.isRunning { kill(pid, SIGKILL) }
+                }
+            }
             try? output.fileHandleForWriting.close()
             try? output.fileHandleForReading.close()
         }

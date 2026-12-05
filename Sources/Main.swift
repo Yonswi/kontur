@@ -253,6 +253,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         globalClickMonitor = nil
         spaceObserver = nil
         anchorTimer = nil
+        hosting.rootView = AnyView(EmptyView())
     }
 
     private func activeScreen() -> NSScreen? {
@@ -1120,6 +1121,16 @@ private final class LiveStatusDotNSView: NSView {
         applyAppearanceAndAnimation()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            core.removeAllAnimations()
+            halo.removeAllAnimations()
+        } else {
+            applyAppearanceAndAnimation()
+        }
+    }
+
     func setStatus(_ newStatus: LiveStatusDotView.Status) {
         guard status != newStatus else { return }
         status = newStatus
@@ -1224,6 +1235,15 @@ private final class PulseSignalBarsNSView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         render()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            for bar in bars { bar.removeAllAnimations() }
+        } else {
+            render()
+        }
     }
 
     func update(active: Bool, busy: Bool) {
@@ -1617,7 +1637,8 @@ struct SettingsView: View {
             login.refresh()
         }
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-            login.usingDirectMode = NetworkAccess.usingDirectMode
+            let next = NetworkAccess.usingDirectMode
+            if login.usingDirectMode != next { login.usingDirectMode = next }
         }
     }
 

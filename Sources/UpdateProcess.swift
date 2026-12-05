@@ -1,17 +1,35 @@
 import Darwin
 import Foundation
 
+final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if request.url?.scheme?.lowercased() == "https" {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
 enum UpdateProcess {
     private static let maximumArchiveBytes = 128 * 1024 * 1024
 
     static func downloadArchive(from url: URL, to file: URL) async throws {
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 300
-        let session = URLSession(configuration: configuration)
+        let session = URLSession(configuration: configuration, delegate: HTTPSOnlyRedirectDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(from: url)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url?.scheme?.lowercased() == "https",
               http.expectedContentLength <= Int64(maximumArchiveBytes) else { throw UpdateError.invalidRelease }
         try Data().write(to: file, options: .withoutOverwriting)
         let output = try FileHandle(forWritingTo: file)

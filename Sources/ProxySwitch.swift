@@ -50,14 +50,20 @@ final class ProxySwitchButton: NSButton {
         let x = rail.minX + inset + max(0, rail.width - inset * 2) * position.fraction
         let color: NSColor = failed ? .systemRed : position == .waiting ? .systemOrange
             : position == .on ? .systemGreen : .secondaryLabelColor
+        var trackBg: CGColor = NSColor.clear.cgColor
+        var trackBorder: CGColor = NSColor.clear.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            trackBg = color.withAlphaComponent(position == .on ? 0.92 : position == .waiting ? 0.28 : 0.20).cgColor
+            trackBorder = color.withAlphaComponent(failed || position == .waiting ? 0.85 : position == .on ? 0.15 : 0.14).cgColor
+        }
         let from = thumb.presentation()?.position ?? thumb.position
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         track.frame = rail
         track.cornerRadius = rail.height / 2
-        track.backgroundColor = color.withAlphaComponent(position == .on ? 0.92 : position == .waiting ? 0.28 : 0.20).cgColor
-        track.borderColor = color.withAlphaComponent(failed || position == .waiting ? 0.85 : position == .on ? 0.15 : 0.14).cgColor
+        track.backgroundColor = trackBg
+        track.borderColor = trackBorder
         track.borderWidth = 1
         thumb.bounds = CGRect(x: 0, y: 0, width: radius * 2, height: radius * 2)
         thumb.cornerRadius = radius

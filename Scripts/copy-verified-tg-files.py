@@ -1,13 +1,21 @@
 """Copy only files listed in a dependency manifest."""
 import hashlib
+import stat
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
 
 
 def copy_tree(manifest, source, destination, archive_prefix=None):
     source = source.resolve()
-    archive = tarfile.open(source, "r:gz") if archive_prefix is not None else None
+    wheel = archive_prefix == "--wheel"
+    if wheel:
+        archive = zipfile.ZipFile(source)
+    elif archive_prefix is not None:
+        archive = tarfile.open(source, "r:gz")
+    else:
+        archive = None
     try:
         for line in manifest.read_text().splitlines():
             if not line or line.startswith("#"):
@@ -21,6 +29,12 @@ def copy_tree(manifest, source, destination, archive_prefix=None):
                 if origin.is_symlink() or not origin.is_file() or source not in origin.resolve().parents:
                     raise ValueError(f"Missing or unsafe dependency file: {relative}")
                 content, mode = origin.read_bytes(), origin.stat().st_mode
+            elif wheel:
+                member = archive.getinfo(relative)
+                mode = member.external_attr >> 16
+                if member.is_dir() or stat.S_ISLNK(mode) or member.file_size > 64 * 1024 * 1024:
+                    raise ValueError(f"Unexpected wheel member: {relative}")
+                content = archive.read(member)
             else:
                 member = archive.getmember(f"{archive_prefix}/{relative}")
                 if not member.isfile() or member.size > 64 * 1024 * 1024:
