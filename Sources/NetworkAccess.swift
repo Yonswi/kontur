@@ -15,6 +15,27 @@ enum NetworkAccess {
 
     static let installationURL = URL(fileURLWithPath: "/Applications/Kontur.app")
     static var isInstalled: Bool { isCanonical(bundle: Bundle.main.bundleURL) }
+    static var hasPackagedService: Bool {
+        FileManager.default.isExecutableFile(atPath: Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/KonturNetworkDaemon").path)
+    }
+
+    private(set) static var legacyRetirementError: String?
+
+    static func retireLegacyService() async {
+        guard isInstalled, !hasPackagedService else { return }
+        do {
+            try await service.unregister()
+            legacyRetirementError = nil
+        } catch let error as NSError {
+            if error.domain == SMAppServiceErrorDomain && error.code == Int(kSMErrorJobNotFound) {
+                legacyRetirementError = nil
+            } else {
+                legacyRetirementError = L10n.text("Could not remove the previous network service: ",
+                                                  "Не удалось удалить прежнюю сетевую службу: ") + error.localizedDescription
+            }
+        }
+    }
 
     private(set) static var activeMode: RouteMode = .none
     private static var daemonBrokenInMemory = false
@@ -23,7 +44,9 @@ enum NetworkAccess {
         guard let currentFP = currentDaemonFingerprint() else { return false }
         return UserDefaults.standard.string(forKey: daemonBrokenFingerprintKey) == currentFP
     }
-    static var usingDirectMode: Bool { daemonBrokenForBuild || activeMode == .direct || UserDefaults.standard.bool(forKey: preferDirectKey) }
+    static var usingDirectMode: Bool {
+        !hasPackagedService || daemonBrokenForBuild || activeMode == .direct || UserDefaults.standard.bool(forKey: preferDirectKey)
+    }
 
     private static func markDaemonBroken() {
         daemonBrokenInMemory = true
@@ -43,6 +66,7 @@ enum NetworkAccess {
     }
 
     static func register() throws {
+        guard hasPackagedService else { throw Failure(L10n.text("This build uses direct macOS authorization", "Эта сборка использует прямое разрешение macOS")) }
         guard isInstalled else { throw Failure(L10n.text("Move Kontur to Applications and open it from there", "Перемести Kontur в папку «Программы» и открой оттуда")) }
         try service.register()
     }
@@ -59,6 +83,13 @@ enum NetworkAccess {
         }
         if SystemSOCKS.isVPNPrimary() {
             throw Failure(L10n.text("A VPN is active — disconnect it before enabling Zapret", "Активен VPN — отключи его перед запуском Zapret"))
+        }
+        if !hasPackagedService {
+            try await Task.detached(priority: .userInitiated) {
+                try SystemSOCKS.enable(port: port, allowInteraction: allowInteraction)
+            }.value
+            activeMode = .direct
+            return
         }
 
         if !allowInteraction && service.status == .enabled && !SystemSOCKS.hasBackup {

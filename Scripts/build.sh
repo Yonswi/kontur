@@ -76,24 +76,15 @@ swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$w
     Sources/L10n.swift Sources/AppInstallation.swift Sources/UpdateFeed.swift Sources/UpdateProcess.swift \
     Scripts/update-installer.swift -o "$helpers/KonturUpdater"
 codesign --force --sign - "$helpers/KonturUpdater"
-swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
-    NetworkHelper/Protocol.swift NetworkHelper/Client.swift -o "$helpers/KonturNetworkClient"
-swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
-    NetworkHelper/Protocol.swift NetworkHelper/Daemon.swift Sources/L10n.swift Sources/SystemSOCKS.swift -o "$helpers/KonturNetworkDaemon"
-codesign --force --options runtime --identifier local.kontur.network.client --sign - "$helpers/KonturNetworkClient"
-codesign --force --options runtime --identifier local.kontur.network.daemon --sign - "$helpers/KonturNetworkDaemon"
-client_hash="$(codesign -d --verbose=4 "$helpers/KonturNetworkClient" 2>&1 | sed -n 's/^CDHash=//p')"
-[[ "$client_hash" =~ ^[0-9a-f]{40}$ ]]
-python3 - "$daemons/local.kontur.network.plist" "$client_hash" <<'PYTHON'
+# Preserve the service label and path so SMAppService can unregister a previous
+# installation. This bundle contains neither the privileged executable nor its client.
+python3 - "$daemons/local.kontur.network.plist" <<'PYTHON'
 import plistlib
 import sys
 with open(sys.argv[1], "wb") as output:
     plistlib.dump({
         "Label": "local.kontur.network",
         "BundleProgram": "Contents/Helpers/KonturNetworkDaemon",
-        "ProgramArguments": ["KonturNetworkDaemon", sys.argv[2]],
-        "MachServices": {"local.kontur.network": True},
-        "KeepAlive": {"SuccessfulExit": False},
     }, output)
 PYTHON
 plutil -lint "$daemons/local.kontur.network.plist"

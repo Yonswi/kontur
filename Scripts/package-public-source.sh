@@ -49,8 +49,13 @@ home_path = re.compile(
     rb"(?:/(?:Users|home)/|[A-Za-z]:[\\/]Users[\\/])[A-Za-z0-9._-]+"
 )
 
+def require_local_path(path):
+    if path.resolve(strict=True) != path.absolute():
+        raise SystemExit(f"Symbolic link in public source path: {path}")
+
 
 def copy_public_file(source):
+    require_local_path(source)
     mode = source.lstat().st_mode
     if not stat.S_ISREG(mode):
         raise SystemExit(f"Public source must be a regular file: {source}")
@@ -83,6 +88,7 @@ for name in (*documents, cover):
 
 for name in public_trees:
     root = Path(name)
+    require_local_path(root)
     if not stat.S_ISDIR(root.lstat().st_mode):
         raise SystemExit(f"Public source directory must be a real directory: {root}")
     for directory, subdirectories, files in os.walk(root):

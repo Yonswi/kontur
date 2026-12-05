@@ -165,6 +165,10 @@ final class Engine: ObservableObject, Identifiable {
             openNetworkSettings()
             return
         }
+        if !NetworkAccess.hasPackagedService {
+            start(allowNetworkInteraction: true)
+            return
+        }
         if NetworkAccess.service.status == .enabled && !approveService {
             start()
             return

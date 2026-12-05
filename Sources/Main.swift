@@ -91,6 +91,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let resumingUpdate = arguments.contains("--resume-update")
         let resumingSetup = NetworkAccess.isInstalled && arguments.contains(Self.resumeZapret)
         Task { @MainActor in
+            await NetworkAccess.retireLegacyService()
             var canStartZapret = true
             do {
                 try await NetworkAccess.restore()
@@ -664,6 +665,10 @@ private struct PulseZapretCard: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
                             .background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07), in: Capsule())
+                    } else if engine.needsNetworkAuthorization && !SystemSOCKS.hasBackup && !NetworkAccess.hasPackagedService {
+                        Button(L10n.text("Allow…", "Разрешить…"), action: engine.startWithTouchID)
+                            .buttonStyle(.borderless)
+                            .disabled(engine.busy)
                     } else if engine.needsNetworkAuthorization && !SystemSOCKS.hasBackup {
                         Menu(L10n.text("Allow…", "Разрешить…")) {
                             Button(L10n.text("Connect Network Service", "Подключить сетевую службу")) {
@@ -1442,7 +1447,7 @@ final class LoginState: ObservableObject {
     @Published var status = SMAppService.mainApp.status
     @Published var error: String?
     @Published var networkStatus = NetworkAccess.service.status
-    @Published var networkError: String?
+    @Published var networkError = NetworkAccess.legacyRetirementError
     @Published var usingDirectMode = NetworkAccess.usingDirectMode
 
     func refresh() {
@@ -1542,14 +1547,19 @@ struct SettingsView: View {
                             Label(L10n.text("Direct macOS mode (Touch ID)", "Прямой режим macOS (Touch ID)"), systemImage: "touchid")
                             Text(L10n.text("If access expires, Kontur offers a separate confirmation button.", "Если разрешение истечёт, Kontur покажет отдельную кнопку подтверждения."))
                                 .font(.caption).foregroundStyle(.secondary)
-                            Button(L10n.text("Reset & Re-register Service", "Сбросить и перерегистрировать службу")) {
-                                try? NetworkAccess.service.unregister()
-                                NetworkAccess.resetDaemonFallback()
-                                authorizeNetwork()
-                                login.refresh()
+                            if NetworkAccess.hasPackagedService {
+                                Button(L10n.text("Reset & Re-register Service", "Сбросить и перерегистрировать службу")) {
+                                    try? NetworkAccess.service.unregister()
+                                    NetworkAccess.resetDaemonFallback()
+                                    authorizeNetwork()
+                                    login.refresh()
+                                }
+                                .disabled(!NetworkAccess.isInstalled ||
+                                          engines.contains { $0.kind == .zapret && $0.busy })
+                            } else if login.networkError != nil || login.networkStatus == .enabled || login.networkStatus == .requiresApproval {
+                                Button(L10n.text("Remove Previous Network Service", "Удалить прежнюю сетевую службу"),
+                                       action: retryLegacyRetirement)
                             }
-                            .disabled(!NetworkAccess.isInstalled ||
-                                      engines.contains { $0.kind == .zapret && $0.busy })
                         } else if login.networkStatus == .enabled {
                             Label(L10n.text("Service approved", "Служба разрешена"), systemImage: "checkmark.circle")
                             Button(L10n.text("Unregister Service", "Снять регистрацию службы"), action: unregisterNetwork)
@@ -1625,6 +1635,14 @@ struct SettingsView: View {
             login.networkStatus = NetworkAccess.service.status
         }
         if login.networkStatus == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+    }
+
+    private func retryLegacyRetirement() {
+        Task {
+            await NetworkAccess.retireLegacyService()
+            login.networkError = NetworkAccess.legacyRetirementError
+            login.refresh()
+        }
     }
 
     private func unregisterNetwork() {

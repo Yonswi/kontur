@@ -18,7 +18,7 @@ Include the Kontur version, macOS version, architecture (Apple Silicon arm64), a
 
 In scope for Kontur reports:
 - **Bundled runtime & transport verification**: TLS certificate and hostname checks patched into TG WS Proxy (`Scripts/tg-security.patch`), preventing key logging and unverified downgrade.
-- **Privileged network control**: XPC code-signing requirement + active console UID check in `KonturNetworkDaemon`, off-main-actor Touch ID Direct Mode (`SCPreferencesCreateWithAuthorization`), backup validation, and atomic recovery.
+- **Network control**: Direct macOS authorization (`SCPreferencesCreateWithAuthorization`), backup validation, and atomic recovery. Since 0.6.11 the distribution has no privileged network executables.
 - **Local secrets**: Cryptographic creation (`0600`) and non-symlinked atomic replacement of `telegram.key` (including Auto-Repair's `resetAndRecreate`).
 - **Auto-Repair safeguards**: Strict exclusion of root/system processes and unrelated user applications during automatic cleanup (`killOrphanedKonturProcesses` targets only Kontur bundle processes belonging to the current UID; third-party process termination requires a dedicated explicit click).
 - **Installer safety**: Strict nested static signature & bundle-ID validation and atomic `renameatx_np` replacement inside `/Applications/Kontur.app`.
@@ -39,7 +39,7 @@ In scope for Kontur reports:
 
 В область отчётов входят:
 - проверка TLS и изоляция встроенного Telegram-прокси (`Scripts/tg-security.patch`);
-- привилегированный сетевой помощник (`KonturNetworkDaemon`), XPC-валидация, прямой режим Touch ID и восстановление настроек `SOCKS5`;
+- прямое разрешение macOS и восстановление настроек `SOCKS5`. Начиная с 0.6.11 привилегированные сетевые исполняемые файлы в сборку не входят;
 - криптостойкое создание (`0600`) и защита от подмены симлинком для `telegram.key` (включая `resetAndRecreate` в Автопочинке);
 - ограничения безопасности Автопочинки (автоматическое завершение ограничено только процессами Kontur текущего пользователя; завершение стороннего пользовательского процесса возможно только отдельной явной кнопкой);
 - проверка подписи и атомарная установка бандла в `/Applications/Kontur.app`.

@@ -1,6 +1,6 @@
 # Kontur Privacy Policy
 
-*Last updated: 2026-12-05 · Applies to Kontur 0.6.x for macOS*
+*Last updated: 2026-12-05 · Applies to Kontur 0.6.11 for macOS*
 
 [Русский](#русский)
 
@@ -16,7 +16,7 @@ All application settings and runtime artifacts remain strictly on your local Mac
 | --- | --- |
 | User preferences (`interface.language`, configured ports, autostart flags, check interval, last working Zapret profile, Telegram offer state, network mode preference, and daemon build fingerprint) | Stored in standard macOS `UserDefaults` for `local.kontur.menubar` until modified or deleted by you. Automatic language selection reads the system's preferred UI language. |
 | Local Telegram MTProto secret key | Generated with the macOS cryptographic random generator and stored in `~/Library/Application Support/Kontur/telegram.key` with `0600` file permissions. Kontur passes it locally to TG WS Proxy and embeds it in the `tg://proxy` invitation URL, which is opened automatically only in a Telegram Desktop app whose code-signing identity Kontur can verify. Copying the link places it on your clipboard. |
-| System SOCKS5 route backup (`zapret.systemSOCKS.backup`) | Stored temporarily while Zapret alters the active macOS network service's SOCKS5 settings (either via the privileged network helper or Touch ID Direct Mode) so Kontur can restore prior settings on stop, repair, quit, or recovery. Removed once settings are verified as restored. |
+| System SOCKS5 route backup (`zapret.systemSOCKS.backup`) | Stored temporarily while Zapret alters the active macOS network service's SOCKS5 settings using direct macOS authorization. It is removed once the prior settings are verified as restored. |
 | In-app Activity Journal & Auto-Repair step log | Stores up to 150 recent status events per proxy and current repair steps in RAM only. Nothing is uploaded, and logs clear automatically when Kontur exits. |
 
 ### 2. Local System Inspection (Auto-Repair)
@@ -44,7 +44,7 @@ macOS and other applications manage their own backups, clipboard features, and d
 ### 4. Deleting Local Data & Uninstalling
 
 1. Turn off **Zapret** and **TG WS Proxy** inside Kontur so your macOS SOCKS5 settings are restored.
-2. In **Kontur → Settings**, unregister the network service (if registered) and turn off **Open Kontur at Login**.
+2. In **Kontur → Settings**, remove the previous network service if offered and turn off **Open Kontur at Login**.
 3. Quit Kontur and move `/Applications/Kontur.app` to Trash.
 4. Optionally remove `~/Library/Application Support/Kontur/` and `~/Library/Preferences/local.kontur.menubar.plist`, and delete the saved proxy entry inside the Telegram app.
 
@@ -92,7 +92,7 @@ Kontur не отправляет этим сервисам локальные н
 ### 4. Удаление данных и деинсталляция
 
 1. Выключите **Zapret** и **TG WS Proxy**, чтобы вернуть прежние сетевые настройки macOS.
-2. В разделе **Настройки** Kontur при необходимости снимите регистрацию сетевой службы и отключите запуск при входе.
+2. В разделе **Настройки** Kontur удалите прежнюю сетевую службу, если появился такой пункт, и отключите запуск при входе.
 3. Закройте Kontur и удалите `/Applications/Kontur.app` в Корзину.
 4. При желании удалите `~/Library/Application Support/Kontur/`, `~/Library/Preferences/local.kontur.menubar.plist` и запись прокси внутри клиента Telegram.
 

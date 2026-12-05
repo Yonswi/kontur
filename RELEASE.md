@@ -52,7 +52,8 @@ update-capable version must be installed via the DMG.
    checksums before publishing over GitHub Releases.
 4. Verify the public release and update assets. The release description and the published
    `Kontur-update-notes.md` asset must match the UTF-8 bytes authenticated by
-   the manifest. The app reads release assets directly from GitHub Releases.
+   the manifest. The signed manifest also covers the DMG and source ZIP.
+   The app reads release assets directly from GitHub Releases.
 
 The signer keeps the raw P-256 key inside Secure Enclave. The local Keychain
 stores only a device-bound encrypted reference. The signing machine is

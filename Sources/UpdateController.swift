@@ -69,15 +69,15 @@ final class UpdateController: ObservableObject {
         let destination = NetworkAccess.installationURL
         let publicKey = Bundle.main.object(forInfoDictionaryKey: "KonturUpdatePublicKey") as? String
         let directory = try await Task.detached(priority: .userInitiated) {
-            let (archive, response) = try await URLSession.shared.download(from: release.archive)
-            defer { try? FileManager.default.removeItem(at: archive) }
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateError.invalidRelease }
-            try release.manifest.verifyArchive(archive)
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("kontur-update-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
             do {
+                let archive = directory.appendingPathComponent("download.zip")
+                try await UpdateProcess.downloadArchive(from: release.archive, to: archive)
+                try release.manifest.verifyArchive(archive)
                 try UpdateProcess.run("/usr/bin/ditto", ["-x", "-k", archive.path, directory.path])
+                try FileManager.default.removeItem(at: archive)
                 let source = directory.appendingPathComponent("Kontur.app")
                 guard let bundle = Bundle(url: source),
                       bundle.object(forInfoDictionaryKey: "KonturUpdatePublicKey") as? String == publicKey,

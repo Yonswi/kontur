@@ -81,7 +81,8 @@ jobs:
           grep -q '^-' "$output/notes.md"
           printf '\nApple Silicon (arm64), macOS 13+. Сборка подписана ad-hoc. Контрольные суммы в приложенном файле SHA-256.\n' >> "$output/notes.md"
           python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_bytes(p.read_bytes().strip())' "$output/notes.md"
-          Scripts/package-update.sh dist/Kontur.app "$output/notes.md" "$output/update"
+          Scripts/package-update.sh dist/Kontur.app "$output/notes.md" \
+            "$output/Kontur-$VERSION.dmg" "$output/Kontur-$VERSION-source.zip" "$output/update"
           mv "$output/update/"* "$output/"
           rmdir "$output/update"
           cd "$output"
@@ -152,8 +153,14 @@ jobs:
           Path("release/publisher.der").write_bytes(bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200") + public)
           Path("release/Kontur-update.sig").write_bytes(base64.b64decode(authorization["signature"], validate=True))
           manifest = json.loads(Path("release/Kontur-update.json").read_bytes())
-          assert manifest["version"] == os.environ["VERSION"]
-          for name, field in [("Kontur-update.zip", "archiveSHA256"), ("notes.md", "notesSHA256")]:
+          version = os.environ["VERSION"]
+          assert manifest["version"] == version
+          for name, field in [
+              ("Kontur-update.zip", "archiveSHA256"),
+              ("notes.md", "notesSHA256"),
+              (f"Kontur-{version}.dmg", "dmgSHA256"),
+              (f"Kontur-{version}-source.zip", "sourceSHA256"),
+          ]:
               with (Path("release") / name).open("rb") as file:
                   assert hashlib.file_digest(file, "sha256").hexdigest() == manifest[field]
           PYVERIFY

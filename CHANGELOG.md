@@ -4,6 +4,12 @@
 
 ## English
 
+### 0.6.11
+
+- Removed the privileged network executables. Zapret uses standard macOS authorization for network changes.
+- Limited update download size and included DMG and source checksums in the signed release manifest.
+- Refused symbolic links in all public source packaging paths.
+
 ### 0.6.10
 
 - Zapret opens macOS network service approval on first setup and starts when approval is granted.
@@ -67,6 +73,12 @@
 ---
 
 ## Русский
+
+### 0.6.11
+
+- Убрана привилегированная сетевая служба. Zapret запрашивает изменение сети напрямую у macOS.
+- Ограничен размер загрузки обновлений. Подпись релиза теперь покрывает и DMG, и архив исходников.
+- Упаковка исходников отклоняет символические ссылки на всём пути к файлам.
 
 ### 0.6.10
 
