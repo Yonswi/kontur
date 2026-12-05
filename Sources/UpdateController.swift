@@ -14,9 +14,9 @@ final class UpdateController: ObservableObject {
     @Published private(set) var message: String?
 
     private var schedule: Task<Void, Never>?
-    private let handoff: (URL) async throws -> Void
+    private let handoff: @MainActor (URL) async throws -> Void
 
-    init(handoff: @escaping (URL) async throws -> Void) {
+    init(handoff: @escaping @MainActor (URL) async throws -> Void) {
         self.handoff = handoff
     }
 
