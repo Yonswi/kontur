@@ -66,15 +66,14 @@ struct UpdateRelease: Sendable {
     static func latest(after build: Int, installedVersion: String, publicKey: Data) async throws -> Self? {
         let payload = try await data(latestManifest, limit: 4096)
         let candidate = try UpdateManifest.decode(payload)
-        guard candidate.build > build,
-              candidate.version.compare(installedVersion, options: .numeric) == .orderedDescending else { return nil }
-
         let tag = "v" + candidate.version
         async let notesData = data(asset(tag: tag, name: "Kontur-update-notes.md"), limit: 256_000)
         async let signature = data(asset(tag: tag, name: "Kontur-update.sig"), limit: 256)
         guard let notes = String(data: try await notesData, encoding: .utf8) else { throw UpdateError.invalidRelease }
         let verified = try await UpdateManifest.verify(payload, signature: signature,
                                                       publicKey: publicKey, tag: tag, notes: notes)
+        guard verified.build > build,
+              verified.version.compare(installedVersion, options: .numeric) == .orderedDescending else { return nil }
         return Self(manifest: verified, notes: notes)
     }
 
