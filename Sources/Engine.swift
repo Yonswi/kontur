@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import ServiceManagement
 import SwiftUI
 
 @MainActor
@@ -154,14 +155,18 @@ final class Engine: ObservableObject, Identifiable {
 
     func startFromMenu(approveService: Bool = false, openNetworkSettings: @escaping @MainActor () -> Void) {
         guard !busy else { return }
-        if kind == .telegram || (NetworkAccess.isInstalled && !approveService) {
-            start(openTelegram: kind == .telegram)
+        if kind == .telegram {
+            start(openTelegram: true)
             return
         }
         guard NetworkAccess.isInstalled else {
             needsInstallation = true
             set(.off)
             openNetworkSettings()
+            return
+        }
+        if NetworkAccess.service.status == .enabled && !approveService {
+            start()
             return
         }
         NetworkAccess.resetDaemonFallback()
@@ -171,7 +176,7 @@ final class Engine: ObservableObject, Identifiable {
             guard let self else { return }
             do {
                 try await NetworkApproval.complete(
-                    openSettings: openNetworkSettings,
+                    openSettings: { SMAppService.openSystemSettingsLoginItems() },
                     status: { NetworkAccess.service.status },
                     register: { try NetworkAccess.register() }
                 )
@@ -489,7 +494,7 @@ final class Engine: ObservableObject, Identifiable {
     }
 
     @discardableResult
-    func restoreNetworkInteractively(waitForSupervisor: Bool = false) async -> Bool {
+    func restoreNetworkForRepair(waitForSupervisor: Bool = false, allowInteraction: Bool = false) async -> Bool {
         guard kind == .zapret, !restoringNetwork, !Task.isCancelled else { return false }
         restoringNetwork = true
         defer { restoringNetwork = false }
@@ -508,7 +513,7 @@ final class Engine: ObservableObject, Identifiable {
             }
             return false
         }
-        guard await restoreSystemRoute(allowInteraction: true) else { return false }
+        guard await restoreSystemRoute(allowInteraction: allowInteraction) else { return false }
         needsNetworkAuthorization = false
         await releasePort()
         guard process == nil else {

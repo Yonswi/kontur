@@ -61,6 +61,9 @@ enum NetworkAccess {
             throw Failure(L10n.text("A VPN is active — disconnect it before enabling Zapret", "Активен VPN — отключи его перед запуском Zapret"))
         }
 
+        if !allowInteraction && service.status == .enabled && !SystemSOCKS.hasBackup {
+            UserDefaults.standard.removeObject(forKey: preferDirectKey)
+        }
         let preferDirect = UserDefaults.standard.bool(forKey: preferDirectKey)
         let usedDaemon = try await enableWithFallback(
             tryDaemon: {

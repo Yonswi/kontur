@@ -45,7 +45,6 @@ enum RepairActionKind: Equatable, Sendable {
     case switchEnginePort(engine: Engine.Kind, from: String, to: UInt16)
     case terminatePortHolder(engine: Engine.Kind, port: UInt16, holder: PortHolder)
     case recreateTelegramKey
-    case enableDirectNetworkMode
     case flushDNSAndResetProfile
     case flushDNS
     case restartEngine(engine: Engine.Kind)
@@ -732,17 +731,17 @@ enum RepairAnalyzer {
                 id: "service",
                 title: L10n.text("macOS proxy control", "Управление прокси macOS"),
                 status: .warning,
-                detail: L10n.text("Background service waiting or blocked by macOS; Direct Mode (Touch ID) ready",
-                                  "Фоновая служба ждёт разрешения или заблокирована macOS; доступен прямой режим (Touch ID)")
+                detail: L10n.text("macOS is waiting for permission to run the network service",
+                                  "macOS ждёт разрешения на запуск сетевой службы")
             ))
             issues.append(RepairIssue(
                 id: "network-service-blocked",
                 target: .zapret,
                 severity: .error,
-                title: L10n.text("Network service needs approval or fallback", "Сетевая служба требует разрешения или обхода"),
+                title: L10n.text("Network service needs approval", "Сетевая служба требует разрешения"),
                 detail: L10n.text("macOS has not granted background helper execution for Kontur.", "macOS ещё не разрешила фоновую сетевую службу Kontur."),
-                proposedFix: L10n.text("Switch to Direct Mode (Touch ID) and start Zapret", "Переключить на прямой режим (Touch ID) и запустить Zapret"),
-                actions: [.enableDirectNetworkMode, .restartEngine(engine: .zapret)],
+                proposedFix: L10n.text("Approve the network service and start Zapret", "Разрешить сетевую службу и запустить Zapret"),
+                actions: [.openInstaller],
                 alternative: nil,
                 priority: 9
             ))
@@ -1416,9 +1415,9 @@ final class RepairCoordinator: ObservableObject {
                 break
             }
             if case .openInstaller = action {
-                let id = beginStep(L10n.text("Open Kontur installer", "Открыть установщик Kontur"))
+                let id = beginStep(titleForAction(action))
                 openInstaller()
-                finishStep(id, status: .succeeded, detail: L10n.text("Move Kontur to Applications in the installer window", "Подтверди перенос в «Программы» в открывшемся окне"))
+                finishStep(id, status: .succeeded, detail: L10n.text("Finish Kontur setup to continue", "Заверши настройку Kontur, чтобы продолжить"))
                 hadInteractiveHandoff = true
                 break
             }
@@ -1442,7 +1441,7 @@ final class RepairCoordinator: ObservableObject {
         }
 
         if hadInteractiveHandoff {
-            outcome = .partial(L10n.text("Continue in the opened Kontur installer window", "Продолжи установку в открывшемся окне"))
+            outcome = .partial(L10n.text("Finish Kontur setup to continue", "Заверши настройку Kontur, чтобы продолжить"))
             return
         }
 
@@ -1474,7 +1473,6 @@ final class RepairCoordinator: ObservableObject {
         var seenClearProxy = false
         var orphanPIDs: [pid_t] = []
         var orphanNames: [String] = []
-        var seenDirectMode = false
         var seenFlushReset = false
         var seenFlushDNS = false
         var seenTGKey = false
@@ -1505,10 +1503,6 @@ final class RepairCoordinator: ObservableObject {
                 for name in names where !orphanNames.contains(name) { orphanNames.append(name) }
             case .switchEnginePort(let engine, _, _):
                 guard seenPortSwitch.insert(engine).inserted else { continue }
-                preRestart.append(action)
-            case .enableDirectNetworkMode:
-                guard !seenDirectMode else { continue }
-                seenDirectMode = true
                 preRestart.append(action)
             case .flushDNSAndResetProfile:
                 guard !seenFlushReset else { continue }
@@ -1607,7 +1601,7 @@ final class RepairCoordinator: ObservableObject {
 
         case .restoreStaleBackup:
             guard let zapret else { return .skipped("") }
-            guard await zapret.restoreNetworkInteractively(waitForSupervisor: true) else {
+            guard await zapret.restoreNetworkForRepair(waitForSupervisor: true) else {
                 return .failed(Task.isCancelled ? L10n.text("Canceled", "Отменено") : zapret.state.label)
             }
             zapret.appendRepairNote(L10n.text("Restored macOS network route", "Восстановлен сетевой маршрут macOS"))
@@ -1734,12 +1728,6 @@ final class RepairCoordinator: ObservableObject {
                 return .failed(error.localizedDescription)
             }
 
-        case .enableDirectNetworkMode:
-            zapret?.cancelApprovalAndUseDirectMode()
-            SystemSOCKS.resetAuthorization()
-            zapret?.appendRepairNote(L10n.text("Switched to Direct Mode (Touch ID)", "Включён прямой режим (Touch ID)"))
-            return .succeeded(L10n.text("Direct Mode enabled", "Прямой режим включён"))
-
         case .flushDNSAndResetProfile:
             zapret?.resetSavedZapretProfile()
             _ = await RepairSystemInspector.runProcess("/usr/bin/dscacheutil", arguments: ["-flushcache"], timeout: .seconds(3))
@@ -1788,7 +1776,7 @@ final class RepairCoordinator: ObservableObject {
         }
         engine.clearFailureState()
         engine.appendRepairNote(L10n.text("Restarting and verifying…", "Перезапуск и проверка…"))
-        engine.start(openTelegram: openTelegram, allowNetworkInteraction: engine.kind == .zapret)
+        engine.start(openTelegram: openTelegram)
 
         let waitDuration: Duration = engine.kind == .zapret ? .seconds(50) : .seconds(15)
         let deadline = ContinuousClock.now + waitDuration
@@ -1827,7 +1815,7 @@ final class RepairCoordinator: ObservableObject {
 
     private func titleForAction(_ action: RepairActionKind) -> String {
         switch action {
-        case .openInstaller: L10n.text("Install Kontur", "Установка Kontur")
+        case .openInstaller: L10n.text("Set Up Kontur", "Настройка Kontur")
         case .fixComponentPermissions: L10n.text("Restore component permissions", "Восстановление прав компонентов")
         case .disconnectNativeVPN(let service): L10n.text("Disconnect VPN «\(service)»", "Отключение VPN «\(service)»")
         case .waitForVPNDisconnect(let appName, _):
@@ -1840,7 +1828,6 @@ final class RepairCoordinator: ObservableObject {
         case .switchEnginePort(let kind, _, let to): L10n.text("Switch \(kind.name) port to \(to)", "Переключение \(kind.name) на порт \(to)")
         case .terminatePortHolder(_, let port, let holder): L10n.text("Close \(holder.displayName) on port \(port)", "Закрытие \(holder.displayName) (порт \(port))")
         case .recreateTelegramKey: L10n.text("Regenerate Telegram key", "Пересоздание ключа Telegram")
-        case .enableDirectNetworkMode: L10n.text("Enable Direct Mode (Touch ID)", "Включение прямого режима (Touch ID)")
         case .flushDNSAndResetProfile: L10n.text("Flush DNS & reset Zapret profile", "Очистка DNS и сброс профиля")
         case .flushDNS: L10n.text("Flush macOS DNS cache", "Очистка кэша DNS")
         case .restartEngine(let kind): L10n.text("Start & verify \(kind.name)", "Запуск и проверка \(kind.name)")

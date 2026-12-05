@@ -30,8 +30,13 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private lazy var repair = RepairCoordinator(
         engines: engines,
         openInstaller: { [weak self] in
-            self?.popover.performClose(nil)
-            self?.showNetworkGuide()
+            guard let self else { return }
+            popover.performClose(nil)
+            if NetworkAccess.isInstalled {
+                engines.first { $0.kind == .zapret }?.startFromMenu(approveService: true, openNetworkSettings: showNetworkGuide)
+            } else {
+                showNetworkGuide()
+            }
         },
         openActivity: { [weak self] in
             self?.showSettings(tab: 1)
@@ -96,6 +101,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard !quitting else { return }
             for engine in engines {
                 if engine.kind == .zapret && !canStartZapret { continue }
+                if engine.kind == .zapret && resumingSetup && !resumingUpdate {
+                    engine.startFromMenu(openNetworkSettings: showNetworkGuide)
+                    continue
+                }
                 if (!resumingUpdate && engine.autostart) || (engine.kind == .zapret && resumingSetup) ||
                     (engine.kind == .telegram && arguments.contains(Self.resumeTelegram)) {
                     engine.start()
@@ -333,7 +342,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func restoreNetwork() {
         guard let zapret = engines.first(where: { $0.kind == .zapret }) else { return }
-        Task { _ = await zapret.restoreNetworkInteractively() }
+        Task { _ = await zapret.restoreNetworkForRepair(allowInteraction: true) }
     }
 
     @objc private func openTelegram() {
@@ -1296,8 +1305,10 @@ struct EngineSwitch: NSViewRepresentable {
 
         @objc func changed(_ sender: ProxySwitchButton) {
             if engine.requested || engine.waitingForApproval {
+                engine.autostart = false
                 engine.stop()
             } else {
+                engine.autostart = true
                 engine.startFromMenu(openNetworkSettings: openNetworkSettings)
             }
 

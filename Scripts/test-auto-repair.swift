@@ -231,7 +231,7 @@ struct AutoRepairTests {
         approvalStuck.usingDirectMode = false
         approvalStuck.zapret = EngineSnapshot(kind: .zapret, state: .off, waitingForApproval: true)
         let rApproval = RepairAnalyzer.analyze(approvalStuck)
-        precondition(rApproval.issues.contains { $0.id == "network-service-blocked" && $0.actions == [.enableDirectNetworkMode, .restartEngine(engine: .zapret)] })
+        precondition(rApproval.issues.contains { $0.id == "network-service-blocked" && $0.actions == [.openInstaller] })
     }
 
     private static func verifyRuntimeDegradedAndPriority() {

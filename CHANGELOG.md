@@ -4,6 +4,10 @@
 
 ## English
 
+### 0.6.10
+
+- Zapret opens macOS network service approval on first setup and starts when approval is granted.
+
 ### 0.6.9
 
 - Prevented an automatic update from hanging while Kontur shuts down a running proxy.
@@ -63,6 +67,10 @@
 ---
 
 ## Русский
+
+### 0.6.10
+
+- При первой настройке Zapret открывает разрешение сетевой службы macOS и запускается сразу после его выдачи.
 
 ### 0.6.9
 
