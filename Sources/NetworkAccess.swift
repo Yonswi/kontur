@@ -28,7 +28,9 @@ enum NetworkAccess {
             try await service.unregister()
             legacyRetirementError = nil
         } catch let error as NSError {
-            if error.domain == SMAppServiceErrorDomain && error.code == Int(kSMErrorJobNotFound) {
+            // The Swift constant for the modern domain was added after macOS 13.
+            let serviceError = error.domain == "SMAppServiceErrorDomain" || error.domain == "kSMErrorDomainFramework"
+            if serviceError && error.code == Int(kSMErrorJobNotFound) {
                 legacyRetirementError = nil
             } else {
                 legacyRetirementError = L10n.text("Could not remove the previous network service: ",
