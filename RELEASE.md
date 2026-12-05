@@ -62,7 +62,7 @@ public key and signatures.
 
 The release and candidate workflows download the pinned Python archive and
 cryptography wheel from their publishers. The unchanged wheels may be read
-from the checksum-verified 0.6.5 DMG. To reuse that cache locally, set
+from the checksum-verified 0.6.12 DMG. To reuse that cache locally, set
 `KONTUR_TG_WHEEL_TREE` to its `Contents/Resources/TG/Modules` directory.
 The build checks archive digests, individual files and both OpenSSL versions.
 

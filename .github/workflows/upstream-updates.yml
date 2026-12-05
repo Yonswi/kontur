@@ -24,10 +24,10 @@ jobs:
       - name: Build and verify candidate
         if: hashFiles('candidate-versions') != ''
         run: |
-          runtime_dmg="$RUNNER_TEMP/Kontur-0.6.5.dmg"
+          runtime_dmg="$RUNNER_TEMP/Kontur-0.6.12.dmg"
           curl --proto '=https' --proto-redir '=https' -fLsS --max-time 120 \
-            https://github.com/Yonswi/kontur/releases/download/v0.6.5/Kontur-0.6.5.dmg -o "$runtime_dmg"
-          printf '%s  %s\n' 56c54839aac1baeb48206b578c6cd9a2977cb45c00aa84c7cee29ceac08f789b "$runtime_dmg" | shasum -a 256 -c
+            https://github.com/Yonswi/kontur/releases/download/v0.6.12/Kontur-0.6.12.dmg -o "$runtime_dmg"
+          printf '%s  %s\n' 62f9281955851ffc07adc0a11a843bd583f84274c3da5173069442cae3a819b1 "$runtime_dmg" | shasum -a 256 -c
           mount="$RUNNER_TEMP/kontur-runtime"
           hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$runtime_dmg"
           trap 'hdiutil detach "$mount"' EXIT

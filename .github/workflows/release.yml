@@ -40,10 +40,10 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          runtime_dmg="$RUNNER_TEMP/Kontur-0.6.5.dmg"
+          runtime_dmg="$RUNNER_TEMP/Kontur-0.6.12.dmg"
           curl --proto '=https' --proto-redir '=https' -fLsS --max-time 120 \
-            https://github.com/Yonswi/kontur/releases/download/v0.6.5/Kontur-0.6.5.dmg -o "$runtime_dmg"
-          printf '%s  %s\n' 56c54839aac1baeb48206b578c6cd9a2977cb45c00aa84c7cee29ceac08f789b "$runtime_dmg" | shasum -a 256 -c
+            https://github.com/Yonswi/kontur/releases/download/v0.6.12/Kontur-0.6.12.dmg -o "$runtime_dmg"
+          printf '%s  %s\n' 62f9281955851ffc07adc0a11a843bd583f84274c3da5173069442cae3a819b1 "$runtime_dmg" | shasum -a 256 -c
           mount="$RUNNER_TEMP/kontur-runtime"
           hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$runtime_dmg"
           trap 'hdiutil detach "$mount"' EXIT
@@ -188,3 +188,19 @@ jobs:
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body | \
             python3 -c 'import json,pathlib,sys; assert json.load(sys.stdin)["body"].encode() == pathlib.Path("notes.md").read_bytes()'
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+  retire-old-releases:
+    if: github.repository == 'Yonswi/kontur' && github.event.head_commit.message == 'Retire obsolete Kontur releases'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Retire approved tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = v0.6.12
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.6.12" --jq '.assets[] | select(.name == "Kontur-0.6.12.dmg") | .digest')" = sha256:62f9281955851ffc07adc0a11a843bd583f84274c3da5173069442cae3a819b1
+          for tag in v0.6.1 v0.6.2 v0.6.4 v0.6.5 v0.6.7 v0.6.8 v0.6.9 v0.6.10 v0.6.11; do
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          done
