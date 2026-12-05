@@ -4,6 +4,10 @@
 
 ## English
 
+### 0.6.8
+
+- Enabled automatic updates from signed GitHub releases. Install this build from the DMG once to enable the update channel.
+
 ### 0.6.7 (2026-12-05)
 
 - Auto-Repair waits for macOS to release the VPN route, checks the network again, and restores SOCKS settings before restarting Zapret.
@@ -55,6 +59,10 @@
 ---
 
 ## Русский
+
+### 0.6.8
+
+- Подключены автообновления из подписанных релизов GitHub. Чтобы включить канал обновлений, один раз установи эту сборку из DMG.
 
 ### 0.6.7 (2026-12-05)
 

@@ -26,6 +26,9 @@ exe="$stage/Contents/MacOS"
 res="$stage/Contents/Resources"
 mkdir -p "$exe" "$res/Licenses" dist
 cp Scripts/Info.plist "$stage/Contents"
+if [[ -z "${KONTUR_UPDATE_PUBLIC_KEY:-}" && -f Scripts/update-public-key.txt ]]; then
+    KONTUR_UPDATE_PUBLIC_KEY="$(cat Scripts/update-public-key.txt)"
+fi
 if [[ -n "${KONTUR_UPDATE_PUBLIC_KEY:-}" ]]; then
     [[ "$KONTUR_UPDATE_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{87}=$ ]]
     /usr/libexec/PlistBuddy -c "Add :KonturUpdatePublicKey string $KONTUR_UPDATE_PUBLIC_KEY" "$stage/Contents/Info.plist"

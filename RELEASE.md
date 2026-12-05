@@ -33,18 +33,30 @@ and every 24 hours while automatic updates are enabled. Settings also supports a
 manual check and install. The release description appears in the menu bar popover
 after a successful restart.
 
-Build with `KONTUR_UPDATE_PUBLIC_KEY` set to the publisher's base64-encoded
-65-byte P-256 X9.63 **public** key. Keep the same public key in successive
-releases. The first update-capable version must be installed via the DMG.
+The publisher's public key lives in `Scripts/update-public-key.txt`. The first
+update-capable version must be installed via the DMG.
 
-1. Bump both the marketing version and the integer build number.
-2. Run `Scripts/package-update.sh dist/Kontur.app release-notes.md update-assets`.
-3. Have the publisher's signer sign the exact `Kontur-update.json` bytes using
-   ECDSA P-256 with SHA-256 and write the DER signature as `Kontur-update.sig`.
-4. Attach the ZIP, JSON and signature to the same stable GitHub release. The
-   tag must equal `v<marketing version>`. Use the same UTF-8 bytes for the
-   release body, including trailing newlines. Verify against the GitHub API
-   `body` field before making the release latest.
+1. Bump the marketing version and the integer build number. Push the commit
+   with the subject `Release Kontur <version>` to `main`. CI builds and tests
+   the app, then uploads the release files as an Actions artifact.
+2. Get the exact `Kontur-update.json` bytes from that artifact or decode the
+   base64 manifest printed by the successful build. Compile the macOS signer
+   with `swiftc Scripts/sign-update.swift -o sign-update`. Confirm that
+   `./sign-update public` matches the committed public key, then run
+   `./sign-update sign Kontur-update.json Kontur-update.sig` and confirm
+   the macOS authorization prompt.
+3. Commit `Scripts/update-release.json` with `version` (without a leading
+   `v`), `run` (the successful build run ID), `commit` (the full build
+   commit SHA), and `signature` (the base64 DER signature). Push it with the
+   subject `Publish signed Kontur <version>`. CI verifies the manifest and
+   checksums before publishing over GitHub Releases.
+4. Verify the public release and update assets. The release description must
+   match the UTF-8 bytes authenticated by the manifest.
+
+The signer keeps the raw P-256 key inside Secure Enclave. The local Keychain
+stores only a device-bound encrypted reference. The signing machine is
+required for future releases using this public key. GitHub only receives the
+public key and signatures.
 
 The candidate workflow reuses the Python runtime and wheels from the
 checksum-verified 0.6.5 DMG. For the same local build inputs, set
