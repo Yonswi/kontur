@@ -4,6 +4,10 @@
 
 ## English
 
+### 0.6.9
+
+- Prevented an automatic update from hanging while Kontur shuts down a running proxy.
+
 ### 0.6.8
 
 - Enabled automatic updates from signed GitHub releases. Install this build from the DMG once to enable the update channel.
@@ -59,6 +63,10 @@
 ---
 
 ## Русский
+
+### 0.6.9
+
+- Исправлено зависание автообновления при остановке запущенного прокси.
 
 ### 0.6.8
 

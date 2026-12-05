@@ -14,9 +14,9 @@ final class UpdateController: ObservableObject {
     @Published private(set) var message: String?
 
     private var schedule: Task<Void, Never>?
-    private let handoff: (URL) -> Bool
+    private let handoff: (URL) async throws -> Void
 
-    init(handoff: @escaping (URL) -> Bool) {
+    init(handoff: @escaping (URL) async throws -> Void) {
         self.handoff = handoff
     }
 
@@ -53,10 +53,6 @@ final class UpdateController: ObservableObject {
                 message = L10n.text("Kontur is up to date.", "У тебя последняя версия Kontur.")
             }
         } catch { message = error.localizedDescription }
-    }
-
-    func installationCancelled() {
-        message = UpdateError.installationFailed.localizedDescription
     }
 
     func install() async {
@@ -105,11 +101,14 @@ final class UpdateController: ObservableObject {
             return
         }
         // A rolled-back build must not retry itself on every automatic launch.
-        preferences.set(max(release.manifest.build, preferences.integer(forKey: Self.attemptedBuildKey)),
-                        forKey: Self.attemptedBuildKey)
-        if !handoff(directory) {
+        let previousAttempt = preferences.integer(forKey: Self.attemptedBuildKey)
+        preferences.set(max(release.manifest.build, previousAttempt), forKey: Self.attemptedBuildKey)
+        do {
+            try await handoff(directory)
+        } catch {
+            preferences.set(previousAttempt, forKey: Self.attemptedBuildKey)
             try? FileManager.default.removeItem(at: directory)
-            throw UpdateError.installationFailed
+            throw error
         }
     }
 }

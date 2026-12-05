@@ -42,13 +42,19 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var launchInstalled: [String]?
     private var pendingUpdate: (directory: URL, resume: [String])?
     private lazy var updates = UpdateController { [weak self] directory in
-        guard let self, !quitting, pendingUpdate == nil else { return false }
-        let resume = engines.filter(\.requested).map {
-            $0.kind == .zapret ? Self.resumeZapret : Self.resumeTelegram
+        guard let self, !quitting, pendingUpdate == nil else { throw UpdateError.installationFailed }
+        let active = engines.filter(\.requested)
+        let resume = active.map { $0.kind == .zapret ? Self.resumeZapret : Self.resumeTelegram }
+        quitting = true
+        do {
+            try await stopEnginesForExit()
+        } catch {
+            quitting = false
+            for engine in active where !engine.busy && !engine.requested { engine.start() }
+            throw error
         }
         pendingUpdate = (directory, resume)
         NSApp.terminate(nil)
-        return true
     }
     private static let resumeZapret = "--setup-zapret"
     private static let resumeTelegram = "--resume-telegram"
@@ -406,53 +412,40 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         .frame(width: 420, height: min(475, max(260, availableHeight - 36)))))
     }
 
-    private func cancelPendingUpdate() {
-        guard let pendingUpdate else { return }
-        try? FileManager.default.removeItem(at: pendingUpdate.directory)
-        self.pendingUpdate = nil
-        updates.installationCancelled()
+    private func stopEnginesForExit() async throws {
+        if SystemSOCKS.hasBackup && !engines.contains(where: { $0.kind == .zapret && $0.busy }) {
+            try await NetworkAccess.restore()
+        }
+        for engine in engines { engine.stop() }
+        let deadline = ContinuousClock.now + .seconds(15)
+        while engines.contains(where: \.busy) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard !engines.contains(where: \.busy), !SystemSOCKS.hasBackup else {
+            throw AppInstallation.Failure(L10n.text("A network component is still stopping. Wait and try again.",
+                                                    "Сетевой компонент ещё останавливается. Подожди и повтори."))
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard instanceLock >= 0 else { return .terminateNow }
-        let needsOrphanRestore = SystemSOCKS.hasBackup && !engines.contains(where: { $0.kind == .zapret && $0.busy })
-        guard needsOrphanRestore || engines.contains(where: \.busy) else { return .terminateNow }
-        guard !quitting else { return .terminateLater }
+        // The updater shuts down engines first. AppKit can then exit synchronously,
+        // without blocking the main actor while it waits for an asynchronous reply.
+        if pendingUpdate != nil { return .terminateNow }
+        guard !quitting else { return .terminateCancel }
+        guard SystemSOCKS.hasBackup || engines.contains(where: \.busy) else { return .terminateNow }
         quitting = true
         Task { @MainActor in
-            if needsOrphanRestore {
-                do {
-                    try await Task.detached(priority: .userInitiated) {
-                        try SystemSOCKS.restore()
-                    }.value
-                } catch {
-                    quitting = false
-                    launchInstalled = nil
-                    cancelPendingUpdate()
-                    sender.reply(toApplicationShouldTerminate: false)
-                    NSApp.activate(ignoringOtherApps: true)
-                    NSAlert(error: error).runModal()
-                    return
-                }
-            }
-            for engine in engines { engine.stop() }
-            let deadline = ContinuousClock.now + .seconds(15)
-            while engines.contains(where: \.busy) && ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            guard !engines.contains(where: \.busy) else {
+            do {
+                try await stopEnginesForExit()
+                sender.reply(toApplicationShouldTerminate: true)
+            } catch {
                 quitting = false
                 launchInstalled = nil
-                cancelPendingUpdate()
                 sender.reply(toApplicationShouldTerminate: false)
-                let alert = NSAlert()
-                alert.messageText = L10n.text("A network component is still stopping", "Сетевой компонент ещё останавливается")
-                alert.informativeText = L10n.text("Wait a moment and try quitting again.", "Подожди немного и попробуй выйти снова.")
                 NSApp.activate(ignoringOtherApps: true)
-                alert.runModal()
-                return
+                NSAlert(error: error).runModal()
             }
-            sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
     }
