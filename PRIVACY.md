@@ -1,6 +1,6 @@
 # Kontur Privacy Policy
 
-*Last updated: 2026-11-30 · Applies to Kontur 0.6.x for macOS*
+*Last updated: 2026-12-05 · Applies to Kontur 0.6.x for macOS*
 
 [Русский](#русский)
 
@@ -34,6 +34,8 @@ Both proxies listen on loopback (`127.0.0.1`) and send traffic from connected cl
 - **Zapret health checks** (routed through the local Zapret SOCKS5 listener while running): lightweight requests to `https://www.youtube.com/generate_204`, `https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg`, and `https://discord.com/api/v10/gateway`.
 - **Auto-Repair direct reachability check** (bypassing system proxies via `--noproxy *` during manual diagnostics/repair): requests to `https://captive.apple.com/hotspot-detect.html` and, if needed, `https://ya.ru/generate_204` to distinguish ISP/Wi-Fi outages from proxy failures.
 - **TG WS Proxy check**: an unauthenticated MTProto handshake probe against Telegram DC2.
+- **TG WS Proxy fallback**: while running, the proxy downloads the public fallback relay list from Flowseal’s repository on GitHub at startup and roughly hourly. If direct delivery fails, the proxy may relay Telegram traffic through an endpoint on that list. A relay can observe the connection IP address and timing.
+- **Update checks**: builds with a release verification key check GitHub Releases on request or, when automatic checks are on, at startup and once a day. Installation downloads a signed update package. These requests carry no local diagnostics or settings.
 
 Kontur does not send local settings, the Telegram proxy key, or diagnostic results to these services. Network requests can reveal the public IP address and timing of the connection. Client traffic sent through the proxies is subject to the privacy policies of the services it reaches. GitHub downloads and issues are governed by GitHub's Privacy Statement.
 
@@ -80,6 +82,8 @@ Kontur — локальное приложение для строки меню 
 - **Проверка Zapret** (через локальный SOCKS5-прокси): запросы к `https://www.youtube.com/generate_204`, `https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg` и `https://discord.com/api/v10/gateway`.
 - **Прямая проверка интернета в «Автопочинке»** (в обход прокси, `--noproxy *`): запросы к `https://captive.apple.com/hotspot-detect.html` и, при необходимости, `https://ya.ru/generate_204`, чтобы отличать отсутствие интернета от сбоя прокси.
 - **Проверка TG WS Proxy**: проверочный MTProto-запрос к дата-центру Telegram DC2 без авторизации в аккаунте.
+- **Резервные узлы TG WS Proxy**: при запуске и примерно раз в час прокси скачивает список резервных узлов из открытого репозитория Flowseal на GitHub. Если прямое подключение недоступно, трафик Telegram может пройти через узел из этого списка. Узел может видеть IP-адрес и время подключения.
+- **Проверка обновлений**: сборки с ключом проверки релизов обращаются к GitHub Releases по запросу либо при запуске и раз в сутки, если включена автопроверка. При установке скачивается подписанный пакет обновления. Локальные настройки и результаты диагностики с этими запросами не передаются.
 
 Kontur не отправляет этим сервисам локальные настройки, ключ Telegram-прокси и результаты диагностики. Сетевые запросы могут раскрывать внешний IP-адрес и время подключения. На трафик клиентов, проходящий через прокси, распространяются политики конфиденциальности сервисов, к которым они подключаются. Загрузка релиза и обсуждения на GitHub регулируются политикой GitHub.
 

@@ -4,6 +4,7 @@
 ._*
 .Spotlight-V100
 .Trashes
+*.log
 
 # Build outputs, release images & archives
 /dist/
@@ -37,7 +38,23 @@ __pycache__/
 # Secrets, signing identities & certificates
 .env
 .env.*
+.envrc
+.direnv/
+.netrc
+.npmrc
+.pypirc
+.git-credentials
+.aws/
+.ssh/
+.secrets/
+secrets/
+credentials/
 *.p12
+*.pfx
+*.pkcs12
+*.jks
+*.keystore
+*.kdbx
 *.p8
 *.pem
 *.cer
@@ -50,6 +67,8 @@ __pycache__/
 AGENTS.md
 .codex/
 .claude/
+.agents/
+.t3/
 .gemini/
 .vscode/
 .idea/

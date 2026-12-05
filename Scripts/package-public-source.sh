@@ -39,9 +39,10 @@ documents = (
 )
 public_trees = ("Sources", "Scripts", "NetworkHelper", "Vendor", ".github/workflows")
 cover = Path("docs/kontur-cover.png")
-excluded_directories = {"__pycache__", "build", "DerivedData", "dist", "xcuserdata"}
+excluded_directories = {"__pycache__", "build", "DerivedData", "dist", "xcuserdata", "secrets", "credentials"}
 excluded_suffixes = {
-    ".app", ".a", ".dmg", ".dylib", ".key", ".o", ".p8", ".p12", ".pem",
+    ".app", ".a", ".cer", ".dmg", ".dylib", ".jks", ".kdbx", ".key", ".keystore", ".log",
+    ".mobileprovision", ".o", ".p8", ".p12", ".pem", ".pfx", ".pkcs12", ".provisionprofile",
     ".pyc", ".xcuserstate", ".zip",
 }
 home_path = re.compile(
