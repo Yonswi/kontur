@@ -4,6 +4,12 @@
 
 ## English
 
+### 0.6.7 (2026-12-05)
+
+- Auto-Repair waits for macOS to release the VPN route, checks the network again, and restores SOCKS settings before restarting Zapret.
+- Repair progress stays available when switching to the VPN app. If macOS needs permission or the tunnel is still active, Kontur reports the blocking step.
+- Process cleanup checks the executable path before stopping a stale process.
+
 ### 0.6.6 (2026-12-03)
 
 - Added update settings, automatic checks for signed Kontur releases, rollback on startup failure, and release notes in the menu bar.
@@ -49,6 +55,12 @@
 ---
 
 ## Русский
+
+### 0.6.7 (2026-12-05)
+
+- «Починка» дожидается освобождения маршрута VPN, повторно проверяет сеть и восстанавливает системный SOCKS перед запуском Zapret.
+- Ход починки сохраняется при переходе в VPN-приложение. Если туннель остался активен или macOS требует разрешение, Kontur показывает, на каком шаге остановилась починка.
+- Перед завершением зависшего процесса Kontur проверяет путь к его исполняемому файлу.
 
 ### 0.6.6 (2026-12-03)
 

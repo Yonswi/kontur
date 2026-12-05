@@ -408,7 +408,10 @@ enum RepairAnalyzer {
         }
 
         // 4. Network backup / stale proxy route
-        let zapretRouteNotRequested = !snapshot.zapret.requested && snapshot.zapret.runningPID == nil
+        let zapretRouteNotRequested = !snapshot.zapret.requested &&
+            (snapshot.zapret.runningPID == nil || snapshot.zapret.isFailed)
+        let retainedZapretListener = zapretRouteNotRequested && snapshot.zapret.isFailed &&
+            snapshot.zapret.runningPID != nil && snapshot.zapretRouteActive
         switch snapshot.backupStatus {
         case .corrupted:
             checks.append(DiagnosticCheck(
@@ -430,7 +433,13 @@ enum RepairAnalyzer {
                 alternative: nil,
                 priority: 4
             ))
-        case .valid(_, let backupPort) where zapretRouteNotRequested:
+        case .valid where zapretRouteNotRequested, .none where retainedZapretListener:
+            let backupPort: Int
+            if case .valid(_, let port) = snapshot.backupStatus {
+                backupPort = port
+            } else {
+                backupPort = Int(snapshot.zapret.port) ?? Engine.Kind.zapret.defaultPort
+            }
             checks.append(DiagnosticCheck(
                 id: "backup",
                 title: L10n.text("Network route state", "Состояние маршрута macOS"),
@@ -953,105 +962,87 @@ enum RepairSystemInspector {
               let parsed = parseLsofOutput(lsof.stdout, currentUID: currentUID) else {
             return nil
         }
-        let cmdResult = await runProcess("/bin/ps", arguments: ["-p", String(parsed.pid), "-o", "command="], timeout: .seconds(2))
-        let command = cmdResult?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? parsed.name
-        let isKontur = isKonturCommand(command)
+        let executable = processExecutable(parsed.pid)
         return PortHolder(
             pid: parsed.pid,
             name: parsed.name,
-            command: command,
+            command: executable ?? parsed.name,
             ownedByCurrentUser: parsed.uid == currentUID,
-            isKonturProcess: isKontur
+            isKonturProcess: parsed.uid == currentUID && orphanInfo(parsed.pid) != nil &&
+                executable.map(isKonturExecutable) == true
         )
     }
 
     nonisolated static func parsePSOutput(
         _ text: String,
         managedPIDs: Set<pid_t>,
-        bundlePath: String,
         currentPID: pid_t,
-        currentUID: uid_t
+        currentUID: uid_t,
+        executableForPID: (pid_t) -> String? = processExecutable
     ) -> [OrphanProcess] {
-        var result: [OrphanProcess] = []
-        let normalizedBundle = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
-        for line in text.split(whereSeparator: \.isNewline) {
-            let trimmed = line.drop(while: { $0.isWhitespace })
-            guard let sp1 = trimmed.firstIndex(where: \.isWhitespace),
-                  let pid = pid_t(trimmed[..<sp1]) else { continue }
-            let afterPid = trimmed[sp1...].drop(while: { $0.isWhitespace })
-            guard let sp2 = afterPid.firstIndex(where: \.isWhitespace),
-                  let ppid = pid_t(afterPid[..<sp2]) else { continue }
-            let afterPpid = afterPid[sp2...].drop(while: { $0.isWhitespace })
-            guard let sp3 = afterPpid.firstIndex(where: \.isWhitespace),
-                  let uid = uid_t(afterPpid[..<sp3]) else { continue }
-            let command = String(afterPpid[sp3...].drop(while: { $0.isWhitespace }))
-
-            guard uid == currentUID else { continue }
-            guard pid != currentPID, !managedPIDs.contains(pid), !managedPIDs.contains(ppid) else { continue }
-            guard !command.contains("--kontur-probe") else { continue }
-            guard isKonturCommand(command, bundlePath: normalizedBundle) else { continue }
-
-            let execName = URL(fileURLWithPath: executablePath(from: command)).lastPathComponent
-            result.append(OrphanProcess(pid: pid, ppid: ppid, uid: uid, name: execName, command: command))
+        text.split(whereSeparator: \.isNewline).compactMap { line in
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            guard fields.count == 3, let pid = pid_t(fields[0]), let ppid = pid_t(fields[1]),
+                  let uid = uid_t(fields[2]), uid == currentUID, pid > 1, ppid == 1,
+                  pid != currentPID, !managedPIDs.contains(pid),
+                  let executable = executableForPID(pid), isKonturExecutable(executable) else { return nil }
+            let name = URL(fileURLWithPath: executable).lastPathComponent
+            return OrphanProcess(pid: pid, ppid: ppid, uid: uid, name: name, command: executable)
         }
-        return result
     }
 
-    nonisolated private static func executablePath(from command: String) -> String {
-        if let range = command.range(of: " --") {
-            return String(command[..<range.lowerBound])
-        }
-        if let range = command.range(of: " -") {
-            return String(command[..<range.lowerBound])
-        }
-        return command.split(separator: " ").first.map(String.init) ?? command
+    nonisolated static func processExecutable(_ pid: pid_t) -> String? {
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(decoding: buffer.prefix(while: { $0 != 0 }), as: UTF8.self)
     }
 
-    nonisolated private static func isKonturCommand(_ command: String, bundlePath: String? = nil) -> Bool {
-        guard command.hasPrefix("/") else { return false }
-        let markers = [
+    nonisolated static func orphanInfo(_ pid: pid_t) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_ppid == 1, info.pbi_uid == getuid() else { return nil }
+        return info
+    }
+
+    nonisolated private static func isKonturExecutable(_ path: String) -> Bool {
+        let executables = [
             "/Kontur.app/Contents/MacOS/EngineRunner",
-            "/Kontur.app/Contents/MacOS/Kontur",
             "/Kontur.app/Contents/Resources/tpws",
-            "/Kontur.app/Contents/Resources/TG/Resources/bootstrap.py",
+            "/Kontur.app/Contents/Resources/TG/Python/bin/python3.12",
         ]
-        if markers.contains(where: { command.contains($0) }) { return true }
-        if let bundlePath, !bundlePath.isEmpty {
-            return command.hasPrefix(bundlePath + "/Contents/MacOS/")
-                || command.hasPrefix(bundlePath + "/Contents/Resources/tpws")
-                || (command.hasPrefix(bundlePath + "/Contents/Resources/TG/") && command.contains("bootstrap.py"))
-        }
-        return false
+        return path.hasPrefix("/") && executables.contains(where: { path.hasSuffix($0) })
     }
 
     nonisolated static func detectOrphanedProcesses(
         managedPIDs: Set<pid_t>,
-        bundlePath: String,
         currentPID: pid_t = getpid(),
         currentUID: uid_t = getuid()
     ) async -> [OrphanProcess] {
-        guard let ps = await runProcess("/bin/ps", arguments: ["-axo", "pid=,ppid=,uid=,command="], timeout: .seconds(3)),
+        guard let ps = await runProcess("/bin/ps", arguments: ["-axo", "pid=,ppid=,uid="], timeout: .seconds(3)),
               ps.status == 0 else { return [] }
-        return parsePSOutput(ps.stdout, managedPIDs: managedPIDs, bundlePath: bundlePath,
-                             currentPID: currentPID, currentUID: currentUID)
+        return parsePSOutput(ps.stdout, managedPIDs: managedPIDs, currentPID: currentPID, currentUID: currentUID)
     }
 
-    nonisolated static func parseScutilNCList(_ text: String) -> String? {
+    nonisolated static func parseScutilNCList(_ text: String, serviceID: String) -> String? {
+        guard UUID(uuidString: serviceID) != nil else { return nil }
         for rawLine in text.split(whereSeparator: \.isNewline) {
-            let line = String(rawLine)
-            guard line.contains("(Connected)") else { continue }
-            guard let firstQuote = line.firstIndex(of: "\""),
-                  let lastQuote = line[line.index(after: firstQuote)...].firstIndex(of: "\"") else { continue }
-            let name = String(line[line.index(after: firstQuote)..<lastQuote])
+            guard let status = rawLine.range(of: "(Connected)") else { continue }
+            let entry = rawLine[status.upperBound...]
+            guard entry.split(whereSeparator: \.isWhitespace).first?.lowercased() == serviceID.lowercased(),
+                  let firstQuote = entry.firstIndex(of: "\""),
+                  let lastQuote = entry[entry.index(after: firstQuote)...].firstIndex(of: "\"") else { continue }
+            let name = String(entry[entry.index(after: firstQuote)..<lastQuote])
             if !name.isEmpty { return name }
         }
         return nil
     }
 
-    nonisolated static func detectNativeVPNService() async -> String? {
-        guard let result = await runProcess("/usr/sbin/scutil", arguments: ["--nc", "list"], timeout: .seconds(3)),
+    nonisolated static func detectNativeVPNService(serviceID: String?) async -> String? {
+        guard let serviceID, UUID(uuidString: serviceID) != nil,
+              let result = await runProcess("/usr/sbin/scutil", arguments: ["--nc", "list"], timeout: .seconds(3)),
               result.status == 0 else { return nil }
-        return parseScutilNCList(result.stdout)
+        return parseScutilNCList(result.stdout, serviceID: serviceID)
     }
 
     nonisolated static func checkDirectInternetReachable() async -> Bool {
@@ -1073,10 +1064,11 @@ enum RepairSystemInspector {
     }
 
     @MainActor
-    static func detectRunningVPNApp() -> (name: String, app: NSRunningApplication)? {
+    static func detectRunningVPNApp(named expectedName: String? = nil) -> (name: String, app: NSRunningApplication)? {
         let running = NSWorkspace.shared.runningApplications
         for candidate in vpnAppCandidates {
             if let app = running.first(where: { app in
+                guard expectedName == nil || app.localizedName == expectedName else { return false }
                 let bid = (app.bundleIdentifier ?? "").lowercased()
                 let name = (app.localizedName ?? "").lowercased()
                 return bid.contains(candidate.bundlePrefix) || name.contains(candidate.displayName.lowercased())
@@ -1134,6 +1126,11 @@ final class RepairCoordinator: ObservableObject {
     private var repairTask: Task<Void, Never>?
     private var dismissedSignature: String?
 
+#if AUTO_REPAIR_TEST
+    var inspectForTest: (() -> RepairReport)?
+    var performForTest: ((RepairActionKind) -> ActionResult)?
+#endif
+
     init(
         engines: [Engine],
         openInstaller: @escaping @MainActor () -> Void,
@@ -1158,9 +1155,10 @@ final class RepairCoordinator: ObservableObject {
         if repairing { return }
         outcome = nil
         steps = []
-        let latest = await scan(includeInternetCheck: true)
-        if autoStart && latest.hasAutoFixableIssues {
+        if autoStart {
             await runRepair()
+        } else {
+            await scan(includeInternetCheck: true)
         }
     }
 
@@ -1185,6 +1183,9 @@ final class RepairCoordinator: ObservableObject {
 
     @discardableResult
     func scan(includeInternetCheck: Bool = true) async -> RepairReport {
+#if AUTO_REPAIR_TEST
+        if let inspectForTest { return inspectForTest() }
+#endif
         scanning = true
         defer { scanning = false }
 
@@ -1196,14 +1197,19 @@ final class RepairCoordinator: ObservableObject {
         let components = RepairSystemInspector.inspectComponents(resources: zapret.resources, launcher: zapret.launcher)
         let isInstalled = NetworkAccess.isInstalled
         let primaryIDs = SystemSOCKS.primaryNetworkServiceIDs()
-        let vpnIface = SystemSOCKS.primaryVPNInterface()
+        let vpnRoute = SystemSOCKS.primaryVPNRoute()
+        let vpnIface = vpnRoute?.interface
         let vpnAppName = vpnIface != nil ? RepairSystemInspector.detectRunningVPNApp()?.name : nil
         let backupStatus = SystemSOCKS.backupStatus
-        let ignorePort: Int? = (zapret.requested || zapret.runningPID != nil || zapret.systemRouteReady) ? Int(zapret.port) : nil
+        let ignorePort: Int?
+        if case .valid(_, let backupPort) = backupStatus {
+            ignorePort = backupPort
+        } else {
+            ignorePort = (zapret.requested || zapret.runningPID != nil || zapret.systemRouteReady) ? Int(zapret.port) : nil
+        }
         let conflictingProxy = SystemSOCKS.detectConflictingProxies(ignoringLoopbackPort: ignorePort)
         let zapretRouteActive = Int(zapret.port).map { SystemSOCKS.isActive(port: $0) } ?? false
         let managedPIDs = Set(engines.compactMap(\.runningPID))
-        let bundlePath = Bundle.main.bundleURL.path
 
         var telegramKeyError: String?
         do { _ = try TelegramSecret.existing() }
@@ -1212,11 +1218,11 @@ final class RepairCoordinator: ObservableObject {
         let daemonStatusBlocked = NetworkAccess.daemonBrokenForBuild || NetworkAccess.service.status != .enabled
         let usingDirectMode = NetworkAccess.usingDirectMode
 
-        async let nativeVPNTask: String? = vpnIface != nil ? RepairSystemInspector.detectNativeVPNService() : nil
+        async let nativeVPNTask: String? = RepairSystemInspector.detectNativeVPNService(serviceID: vpnRoute?.serviceID)
         async let internetTask: Bool? = includeInternetCheck && !primaryIDs.isEmpty
             ? RepairSystemInspector.checkDirectInternetReachable()
             : nil
-        async let orphansTask = RepairSystemInspector.detectOrphanedProcesses(managedPIDs: managedPIDs, bundlePath: bundlePath)
+        async let orphansTask = RepairSystemInspector.detectOrphanedProcesses(managedPIDs: managedPIDs)
 
         var occupied: [Engine.Kind: PortConflictSnapshot] = [:]
         let zapretPortNum = UInt16(zapretSnap.port)
@@ -1275,13 +1281,16 @@ final class RepairCoordinator: ObservableObject {
         )
 
         let analyzed = RepairAnalyzer.analyze(snapshot)
-        report = analyzed
-        hasActiveProblem = !analyzed.isHealthy
+        if !Task.isCancelled {
+            report = analyzed
+            hasActiveProblem = !analyzed.isHealthy
+        }
         return analyzed
     }
 
     func runRepair(customActions: [RepairActionKind]? = nil) async {
         guard !repairing else { return }
+        quickCheckTask?.cancel()
         repairing = true
         outcome = nil
         steps = []
@@ -1352,13 +1361,41 @@ final class RepairCoordinator: ObservableObject {
     }
 
     private func executeRepairPipeline(customActions: [RepairActionKind]?) async {
-        let initialReport = await scan(includeInternetCheck: true)
+        var initialReport = await scan(includeInternetCheck: true)
         guard !Task.isCancelled else {
             outcome = .stillBlocked(L10n.text("Auto-repair canceled", "Автопочинка остановлена"))
             return
         }
 
-        let rawActions = customActions ?? initialReport.issues.flatMap(\.actions)
+        var resumeZapret = false
+        if customActions == nil,
+           !initialReport.issues.contains(where: { $0.actions.contains(.openInstaller) }),
+           let vpn = initialReport.issues.first(where: { $0.id == "active-vpn" }),
+           let action = vpn.actions.first {
+            resumeZapret = vpn.actions.contains(.restartEngine(engine: .zapret))
+            var unusedTelegramOffer = false
+            let id = beginStep(titleForAction(action))
+            switch await perform(action: action, needsTelegramOffer: &unusedTelegramOffer) {
+            case .succeeded(let detail):
+                finishStep(id, status: .succeeded, detail: detail)
+            case .failed(let detail), .skipped(let detail):
+                finishStep(id, status: .failed, detail: detail)
+                outcome = .stillBlocked(detail)
+                return
+            }
+            initialReport = await scan(includeInternetCheck: true)
+            if let blocker = initialReport.issues.first(where: {
+                $0.id == "active-vpn" || $0.id == "conflicting-proxy"
+            }) {
+                outcome = .stillBlocked(blocker.detail)
+                return
+            }
+        }
+
+        var rawActions = customActions ?? initialReport.issues.flatMap(\.actions)
+        if resumeZapret && !initialReport.issues.contains(where: { $0.id == "no-network" || $0.id == "no-internet" }) {
+            rawActions.append(.restartEngine(engine: .zapret))
+        }
         let orderedActions = normalizeActions(rawActions)
         if orderedActions.isEmpty {
             if initialReport.isHealthy {
@@ -1373,7 +1410,7 @@ final class RepairCoordinator: ObservableObject {
         var needsTelegramOffer = false
         var hadInteractiveHandoff = false
 
-        for action in orderedActions {
+        repairActions: for action in orderedActions {
             if Task.isCancelled {
                 hadFailure = true
                 break
@@ -1395,8 +1432,9 @@ final class RepairCoordinator: ObservableObject {
             case .failed(let detail):
                 finishStep(id, status: .failed, detail: detail)
                 hadFailure = true
-                if detail == L10n.text("Authorization was canceled", "Авторизация отменена") {
-                    break
+                if detail == L10n.text("Authorization was canceled", "Авторизация отменена") ||
+                    action == .restoreStaleBackup || action == .resetCorruptedBackup {
+                    break repairActions
                 }
             case .skipped(let detail):
                 finishStep(id, status: .skipped, detail: detail)
@@ -1422,7 +1460,8 @@ final class RepairCoordinator: ObservableObject {
                 ? L10n.text("Partially fixed", "Частично исправлено")
                 : (postReport.issues.first?.detail ?? postReport.summaryHeadline))
         } else {
-            outcome = .stillBlocked(postReport.issues.first?.detail ?? L10n.text("Issue remains", "Проблема осталась"))
+            outcome = .stillBlocked(steps.first(where: { $0.status == .failed })?.detail ??
+                postReport.issues.first?.detail ?? L10n.text("Issue remains", "Проблема осталась"))
         }
     }
 
@@ -1497,13 +1536,16 @@ final class RepairCoordinator: ObservableObject {
         return preRestart
     }
 
-    private enum ActionResult {
+    enum ActionResult {
         case succeeded(String)
         case failed(String)
         case skipped(String)
     }
 
     private func perform(action: RepairActionKind, needsTelegramOffer: inout Bool) async -> ActionResult {
+#if AUTO_REPAIR_TEST
+        if let performForTest { return performForTest(action) }
+#endif
         let zapret = engines.first { $0.kind == .zapret }
         let telegram = engines.first { $0.kind == .telegram }
 
@@ -1529,37 +1571,26 @@ final class RepairCoordinator: ObservableObject {
                                      "Нет прав изменить доступ к: \(failedPaths.joined(separator: ", "))"))
 
         case .disconnectNativeVPN(let serviceName):
-            let res = await RepairSystemInspector.runProcess("/usr/sbin/scutil", arguments: ["--nc", "stop", serviceName], timeout: .seconds(5))
-            if res?.status == 0 {
-                for _ in 0..<16 {
-                    if Task.isCancelled { return .failed(L10n.text("Canceled", "Отменено")) }
-                    if SystemSOCKS.primaryVPNInterface() == nil { break }
-                    try? await Task.sleep(for: .milliseconds(250))
-                }
+            guard let route = SystemSOCKS.primaryVPNRoute() else {
+                return .succeeded(L10n.text("VPN tunnel disconnected", "VPN-туннель отключён"))
             }
-            if SystemSOCKS.primaryVPNInterface() == nil {
-                zapret?.appendRepairNote(L10n.text("Disconnected VPN «\(serviceName)»", "Отключён VPN «\(serviceName)»"))
-                return .succeeded(L10n.text("VPN «\(serviceName)» disconnected", "VPN «\(serviceName)» отключён"))
+            guard let serviceID = route.serviceID,
+                  await RepairSystemInspector.detectNativeVPNService(serviceID: serviceID) == serviceName,
+                  SystemSOCKS.primaryVPNRoute()?.serviceID == serviceID else {
+                return .failed(L10n.text("The VPN route changed. Scan again.", "Маршрут VPN изменился. Запусти проверку снова."))
             }
-            return .failed(L10n.text("Could not disconnect VPN «\(serviceName)»", "Не удалось отключить VPN «\(serviceName)»"))
+            _ = await RepairSystemInspector.runProcess("/usr/sbin/scutil", arguments: ["--nc", "stop", serviceID], timeout: .seconds(5))
+            return await waitForVPNRelease(name: serviceName)
 
-        case .waitForVPNDisconnect(let appName, _):
-            if let detected = RepairSystemInspector.detectRunningVPNApp() {
-                detected.app.activate(options: [])
-            } else if let vpnSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension") {
-                NSWorkspace.shared.open(vpnSettingsURL)
-            }
-            let deadline = ContinuousClock.now + .seconds(30)
-            while ContinuousClock.now < deadline {
-                if Task.isCancelled { return .failed(L10n.text("Canceled", "Отменено")) }
-                if SystemSOCKS.primaryVPNInterface() == nil {
-                    zapret?.appendRepairNote(L10n.text("VPN disconnected", "VPN отключён"))
-                    return .succeeded(L10n.text("VPN tunnel disconnected", "VPN-туннель отключён"))
+        case .waitForVPNDisconnect(let appName, let interface):
+            if let route = SystemSOCKS.primaryVPNRoute(), route.interface == interface {
+                let detected = appName.flatMap { RepairSystemInspector.detectRunningVPNApp(named: $0) }
+                if detected?.app.activate(options: []) != true,
+                   let settings = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension") {
+                    NSWorkspace.shared.open(settings)
                 }
-                try? await Task.sleep(for: .milliseconds(500))
             }
-            let target = appName ?? "VPN"
-            return .failed(L10n.text("Timed out waiting for \(target) disconnect", "Не дождались отключения \(target) (30 с)"))
+            return await waitForVPNRelease(name: appName)
 
         case .resetCorruptedBackup:
             await zapret?.stopAndWait()
@@ -1575,16 +1606,12 @@ final class RepairCoordinator: ObservableObject {
             }
 
         case .restoreStaleBackup:
-            await zapret?.stopAndWait()
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    try SystemSOCKS.forceResetStaleBackup()
-                }.value
-                zapret?.appendRepairNote(L10n.text("Restored macOS network route", "Восстановлен сетевой маршрут macOS"))
-                return .succeeded(L10n.text("Network settings restored", "Сетевые настройки восстановлены"))
-            } catch {
-                return .failed(error.localizedDescription)
+            guard let zapret else { return .skipped("") }
+            guard await zapret.restoreNetworkInteractively(waitForSupervisor: true) else {
+                return .failed(Task.isCancelled ? L10n.text("Canceled", "Отменено") : zapret.state.label)
             }
+            zapret.appendRepairNote(L10n.text("Restored macOS network route", "Восстановлен сетевой маршрут macOS"))
+            return .succeeded(L10n.text("Network settings restored", "Сетевые настройки восстановлены"))
 
         case .clearConflictingProxy(let summary):
             await zapret?.stopAndWait()
@@ -1599,24 +1626,43 @@ final class RepairCoordinator: ObservableObject {
                 return .failed(error.localizedDescription)
             }
 
-        case .killOrphanedKonturProcesses(let pids, let names):
+        case .killOrphanedKonturProcesses(let pids, _):
             let managedPIDs = Set(engines.compactMap(\.runningPID))
-            let currentPID = getpid()
-            let safePIDs = pids.filter { $0 > 1 && $0 != currentPID && !managedPIDs.contains($0) }
-            guard !safePIDs.isEmpty else {
+            let freshOrphans = await RepairSystemInspector.detectOrphanedProcesses(managedPIDs: managedPIDs)
+            let selected = Set(pids)
+            let verified = freshOrphans.compactMap { process -> (process: OrphanProcess, identity: proc_bsdinfo)? in
+                guard selected.contains(process.pid), let identity = RepairSystemInspector.orphanInfo(process.pid) else { return nil }
+                return (process, identity)
+            }
+            guard !verified.isEmpty else {
                 return .skipped(L10n.text("No stale processes remaining", "Зависших процессов уже нет"))
             }
-            for pid in safePIDs { kill(pid, SIGTERM) }
+            guard !Task.isCancelled else { return .failed(L10n.text("Canceled", "Отменено")) }
+
+            func stillOwnsPID(_ entry: (process: OrphanProcess, identity: proc_bsdinfo)) -> Bool {
+                let pid = entry.process.pid
+                guard let info = RepairSystemInspector.orphanInfo(pid),
+                      info.pbi_start_tvsec == entry.identity.pbi_start_tvsec,
+                      info.pbi_start_tvusec == entry.identity.pbi_start_tvusec,
+                      !engines.contains(where: { $0.runningPID == pid }) else { return false }
+                return RepairSystemInspector.processExecutable(pid) == entry.process.command
+            }
+
+            for entry in verified where stillOwnsPID(entry) { kill(entry.process.pid, SIGTERM) }
             let deadline = ContinuousClock.now + .seconds(2)
-            while ContinuousClock.now < deadline {
-                if !safePIDs.contains(where: { kill($0, 0) == 0 }) { break }
+            while verified.contains(where: stillOwnsPID) && ContinuousClock.now < deadline {
+                if Task.isCancelled { return .failed(L10n.text("Canceled", "Отменено")) }
                 try? await Task.sleep(for: .milliseconds(100))
             }
-            for pid in safePIDs where kill(pid, 0) == 0 {
-                kill(pid, SIGKILL)
+            guard !Task.isCancelled else { return .failed(L10n.text("Canceled", "Отменено")) }
+            for entry in verified where stillOwnsPID(entry) {
+                if kill(entry.process.pid, SIGKILL) != 0 && errno != ESRCH {
+                    let name = entry.process.name
+                    return .failed(L10n.text("Could not stop \(name)", "Не удалось завершить \(name)"))
+                }
             }
-            let message = L10n.text("Stopped \(safePIDs.count) orphaned process(es): \(names.joined(separator: ", "))",
-                                    "Завершено процессов: \(safePIDs.count) (\(names.joined(separator: ", ")))")
+            let names = verified.map(\.process.name).joined(separator: ", ")
+            let message = L10n.text("Cleaned up stale Kontur processes: \(names)", "Очищены зависшие процессы Kontur: \(names)")
             zapret?.appendRepairNote(message)
             return .succeeded(message)
 
@@ -1650,6 +1696,13 @@ final class RepairCoordinator: ObservableObject {
                                          "Процесс запущен от другого пользователя или защищён"))
             }
             let engine = kind == .zapret ? zapret : telegram
+            guard let current = await RepairSystemInspector.inspectPortHolder(port),
+                  current.pid == holder.pid, current.ownedByCurrentUser,
+                  RepairSystemInspector.processExecutable(holder.pid) == holder.command else {
+                return .failed(L10n.text("The process holding this port changed. Scan again.",
+                                         "Процесс на этом порту изменился. Запусти проверку снова."))
+            }
+            guard !Task.isCancelled else { return .failed(L10n.text("Canceled", "Отменено")) }
             kill(holder.pid, SIGTERM)
             let deadline = ContinuousClock.now + .seconds(3)
             var freed = false
@@ -1704,14 +1757,38 @@ final class RepairCoordinator: ObservableObject {
         }
     }
 
+    private func waitForVPNRelease(name: String?) async -> ActionResult {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !Task.isCancelled {
+            if SystemSOCKS.primaryVPNRoute() == nil && !SystemSOCKS.primaryNetworkServiceIDs().isEmpty {
+                return .succeeded(L10n.text("VPN route released", "Маршрут VPN освобождён"))
+            }
+            if ContinuousClock.now >= deadline { break }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        if Task.isCancelled { return .failed(L10n.text("Canceled", "Отменено")) }
+        guard let interface = SystemSOCKS.primaryVPNInterface() else {
+            return .failed(L10n.text("VPN is off, but macOS has not restored the primary network route. Check Wi-Fi or Ethernet and try again.",
+                                     "VPN выключен, но macOS ещё не вернула основной маршрут. Проверь Wi-Fi или Ethernet и повтори починку."))
+        }
+        let app = name ?? "VPN"
+        return .failed(L10n.text(
+            "macOS still routes traffic through \(interface). Disconnect in \(app), then press Fix again.",
+            "macOS всё ещё направляет трафик через \(interface). Отключи туннель в \(app) и снова нажми «Починить»."))
+    }
+
     private func restartAndVerify(engine: Engine, openTelegram: Bool) async -> ActionResult {
         if engine.kind == .zapret && SystemSOCKS.isVPNPrimary() {
             return .failed(L10n.text("VPN is still active", "VPN всё ещё активен"))
         }
         await engine.stopAndWait(timeout: .seconds(6))
+        guard !Task.isCancelled else { return .failed(L10n.text("Canceled", "Отменено")) }
+        guard !engine.busy else {
+            return .failed(engine.state.label)
+        }
         engine.clearFailureState()
         engine.appendRepairNote(L10n.text("Restarting and verifying…", "Перезапуск и проверка…"))
-        engine.start(openTelegram: openTelegram)
+        engine.start(openTelegram: openTelegram, allowNetworkInteraction: engine.kind == .zapret)
 
         let waitDuration: Duration = engine.kind == .zapret ? .seconds(50) : .seconds(15)
         let deadline = ContinuousClock.now + waitDuration

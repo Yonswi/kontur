@@ -7,6 +7,7 @@ struct AutoRepairTests {
         verifyHealthyScenario()
         verifyInstallationAndComponents()
         verifyNetworkAndVPNScenarios()
+        await verifyVPNRepairPipeline()
         verifyBackupAndConflictingProxy()
         verifyPortConflicts()
         verifyTelegramKeyAndServiceApproval()
@@ -82,6 +83,82 @@ struct AutoRepairTests {
         precondition(rApp.issues.contains {
             $0.id == "active-vpn" && $0.actions == [.waitForVPNDisconnect(appName: "Happ", interface: "utun225"), .restartEngine(engine: .zapret)]
         })
+    }
+
+    @MainActor
+    private static func verifyVPNRepairPipeline() async {
+        var before = RepairSnapshot()
+        before.vpnInterface = "utun225"
+        before.vpnAppName = "Happ"
+        before.zapret = EngineSnapshot(kind: .zapret, state: .failed("VPN"), requested: false)
+        var after = before
+        after.vpnInterface = nil
+        after.vpnAppName = nil
+        after.backupStatus = .valid(service: "physical-network", port: 10880)
+        after.zapret = EngineSnapshot(kind: .zapret, state: .failed("SOCKS route not released"),
+                                      requested: false, runningPID: 9001)
+        after.zapretRouteActive = true
+        var daemonRoute = after
+        daemonRoute.backupStatus = .none
+        precondition(RepairAnalyzer.analyze(daemonRoute).issues.contains {
+            $0.id == "stale-backup" && $0.actions.contains(.restoreStaleBackup)
+        })
+        let healthy = RepairAnalyzer.analyze(RepairSnapshot())
+        let wait: RepairActionKind = .waitForVPNDisconnect(appName: "Happ", interface: "utun225")
+
+        for run in 1...2 {
+            let coordinator = RepairCoordinator(engines: [], openInstaller: {}, openActivity: {})
+            var reports = [RepairAnalyzer.analyze(before), RepairAnalyzer.analyze(after), healthy]
+            var actions: [RepairActionKind] = []
+            coordinator.inspectForTest = { reports.removeFirst() }
+            coordinator.performForTest = { action in
+                actions.append(action)
+                return .succeeded("OK")
+            }
+            await coordinator.runRepair()
+            precondition(actions == [wait, .restoreStaleBackup, .restartEngine(engine: .zapret)])
+            precondition(reports.isEmpty)
+            guard case .fixed = coordinator.outcome else { preconditionFailure("VPN repair run \(run) did not finish") }
+            print("VPN repair run \(run): waits for route release, rescans, restores SOCKS and verifies restart")
+        }
+
+        let blocked = RepairCoordinator(engines: [], openInstaller: {}, openActivity: {})
+        blocked.inspectForTest = { RepairAnalyzer.analyze(before) }
+        blocked.performForTest = { action in
+            precondition(action == wait, "Tried to change network settings while VPN was still active")
+            return .failed("Tunnel still owns the route")
+        }
+        await blocked.runRepair()
+        precondition(blocked.outcome == .stillBlocked("Tunnel still owns the route"))
+
+        let denied = RepairCoordinator(engines: [], openInstaller: {}, openActivity: {})
+        denied.inspectForTest = { RepairAnalyzer.analyze(after) }
+        denied.performForTest = { action in
+            precondition(action == .restoreStaleBackup, "Restarted Zapret after route restoration failed")
+            return .failed("Network access denied")
+        }
+        await denied.runRepair()
+        precondition(denied.outcome == .stillBlocked("Network access denied"))
+
+        var conflict = after
+        conflict.conflictingProxy = SystemSOCKS.ConflictingProxyInfo(serviceID: "physical-network", activeKinds: ["PAC"])
+        let cautious = RepairCoordinator(engines: [], openInstaller: {}, openActivity: {})
+        var conflictingReports = [RepairAnalyzer.analyze(before), RepairAnalyzer.analyze(conflict)]
+        cautious.inspectForTest = { conflictingReports.removeFirst() }
+        cautious.performForTest = { action in
+            precondition(action == wait, "Cleared a newly discovered foreign proxy without confirmation")
+            return .succeeded("VPN is off")
+        }
+        await cautious.runRepair()
+        guard case .stillBlocked = cautious.outcome else { preconditionFailure("Foreign proxy was not surfaced") }
+
+        var notInstalled = before
+        notInstalled.isInstalled = false
+        let installer = RepairCoordinator(engines: [], openInstaller: {}, openActivity: {})
+        installer.inspectForTest = { RepairAnalyzer.analyze(notInstalled) }
+        installer.performForTest = { _ in preconditionFailure("Tried to change VPN before opening the installer") }
+        await installer.runRepair()
+        guard case .partial = installer.outcome else { preconditionFailure("Installer handoff was skipped") }
     }
 
     private static func verifyBackupAndConflictingProxy() {
@@ -181,22 +258,21 @@ struct AutoRepairTests {
         precondition(parsedLsof?.pid == 42150 && parsedLsof?.name == "python3.12" && parsedLsof?.uid == 501)
 
         let psText = """
-          100     1   501 /Applications/Kontur.app/Contents/MacOS/Kontur
-          200   100   501 /Applications/Kontur.app/Contents/Resources/tpws --port=10880
-          201   200   501 /Applications/Kontur.app/Contents/MacOS/EngineRunner
-          300   200   501 /Applications/Kontur.app/Contents/MacOS/EngineRunner /Applications/Kontur.app/Contents/Resources/TG --kontur-probe 11443
-          400     1   501 /Applications/Kontur.app/Contents/Resources/tpws --port=10808
-          500     1     0 /Applications/Kontur.app/Contents/Helpers/KonturNetworkDaemon
-          600     1   501 zsh -c grep Kontur.app/Contents/Resources/tpws
+          100     1   501
+          200   100   501
+          201   200   501
+          300   100   501
+          400     1   501
+          500     1     0
+          600     1   501
+          700   800   501
         """
         let orphans = RepairSystemInspector.parsePSOutput(
-            psText,
-            managedPIDs: [200],
-            bundlePath: "/Applications/Kontur.app",
-            currentPID: 100,
-            currentUID: 501
+            psText, managedPIDs: [200], currentPID: 100, currentUID: 501,
+            executableForPID: { pid in
+                pid == 600 ? "/bin/zsh" : "/Applications/Kontur.app/Contents/Resources/tpws"
+            }
         )
-        // Must ONLY catch PID 400! Never 100 (self), 200 (live managed), 201 (watcher child ppid=200), 300 (probe), 500 (uid 0), 600 (shell).
         precondition(orphans.count == 1 && orphans[0].pid == 400 && orphans[0].name == "tpws")
 
         let scutilText = """
@@ -204,8 +280,11 @@ struct AutoRepairTests {
         * (Disconnected)   11111111-1111-1111-1111-111111111111 IPSec              "Home VPN"                       [IPSec]
         * (Connected)      22222222-2222-2222-2222-222222222222 IPSec              "Work IKEv2"                     [IPSec]
         """
-        precondition(RepairSystemInspector.parseScutilNCList(scutilText) == "Work IKEv2")
-        precondition(RepairSystemInspector.parseScutilNCList("* (Disconnected) 111 IPSec \"Off\"") == nil)
+        let otherConnected = #"* (Connected) 33333333-3333-3333-3333-333333333333 IPSec "Other VPN""#
+        let list = otherConnected + "\n" + scutilText
+        precondition(RepairSystemInspector.parseScutilNCList(list, serviceID: "22222222-2222-2222-2222-222222222222") == "Work IKEv2")
+        precondition(RepairSystemInspector.parseScutilNCList(list, serviceID: "11111111-1111-1111-1111-111111111111") == nil)
+        precondition(RepairSystemInspector.parseScutilNCList(list, serviceID: "44444444-4444-4444-4444-444444444444") == nil)
     }
 
     private static func verifyTelegramSecretReset() throws {

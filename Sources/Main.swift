@@ -21,6 +21,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var globalClickMonitor: Any?
     private var spaceObserver: NSObjectProtocol?
     private var anchorTimer: Timer?
+    private var returnToRepair = false
     private var instanceLock: Int32 = -1
     private lazy var engines = Engine.Kind.allCases.map {
         Engine($0, resources: Bundle.main.resourceURL!,
@@ -106,6 +107,9 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             repair.resetDismissedConfirmation()
             if let notes = UserDefaults.standard.string(forKey: UpdateController.savedNotesKey) {
                 showReleaseNotes(notes)
+            } else if returnToRepair || repair.repairing {
+                returnToRepair = false
+                showRepair(autoStart: false, refresh: false)
             } else {
                 showDashboard()
             }
@@ -224,6 +228,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        if repair.repairing { returnToRepair = true }
         if let localClickMonitor { NSEvent.removeMonitor(localClickMonitor) }
         if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
         if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
@@ -264,7 +269,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
-    private func showRepair(autoStart: Bool, fromSettings: Bool = false) {
+    private func showRepair(autoStart: Bool, fromSettings: Bool = false, refresh: Bool = true) {
         let availableHeight = status.button?.window?.screen?.visibleFrame.height ?? 550
         showPopover(AnyView(RepairPopoverView(
             coordinator: repair,
@@ -277,8 +282,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         )
         .frame(width: 420, height: min(475, max(260, availableHeight - 36)))))
-        Task { @MainActor [weak self] in
-            await self?.repair.openAndScan(autoStart: autoStart)
+        if refresh {
+            Task { @MainActor [weak self] in
+                await self?.repair.openAndScan(autoStart: autoStart)
+            }
         }
     }
 
@@ -320,7 +327,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func restoreNetwork() {
         guard let zapret = engines.first(where: { $0.kind == .zapret }) else { return }
-        Task { await zapret.restoreNetworkInteractively() }
+        Task { _ = await zapret.restoreNetworkInteractively() }
     }
 
     @objc private func openTelegram() {

@@ -78,7 +78,7 @@ final class Engine: ObservableObject, Identifiable {
 
     }
 
-    var busy: Bool { process != nil || supervisor != nil || approvalTask != nil }
+    var busy: Bool { process != nil || supervisor != nil || approvalTask != nil || restoringNetwork }
     var runningPID: pid_t? { process?.isRunning == true ? process?.processIdentifier : nil }
     var needsAttention: Bool { issueSignature != nil }
     var issueSignature: String? {
@@ -147,7 +147,7 @@ final class Engine: ObservableObject, Identifiable {
     func stopAndWait(timeout: Duration = .seconds(6)) async {
         stop()
         let deadline = ContinuousClock.now + timeout
-        while busy && ContinuousClock.now < deadline {
+        while busy && !Task.isCancelled && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(50))
         }
     }
@@ -191,7 +191,7 @@ final class Engine: ObservableObject, Identifiable {
     }
 
     func start(openTelegram: Bool = false, allowNetworkInteraction: Bool = false) {
-        guard supervisor == nil, process == nil else { return }
+        guard supervisor == nil, process == nil, !restoringNetwork else { return }
         needsNetworkAuthorization = false
         if kind == .zapret {
             guard NetworkAccess.isInstalled else {
@@ -488,14 +488,35 @@ final class Engine: ObservableObject, Identifiable {
         }
     }
 
-    func restoreNetworkInteractively() async {
-        guard kind == .zapret, supervisor == nil, !restoringNetwork else { return }
+    @discardableResult
+    func restoreNetworkInteractively(waitForSupervisor: Bool = false) async -> Bool {
+        guard kind == .zapret, !restoringNetwork, !Task.isCancelled else { return false }
         restoringNetwork = true
         defer { restoringNetwork = false }
-        guard await restoreSystemRoute(allowInteraction: true) else { return }
+        if waitForSupervisor && supervisor != nil {
+            stop()
+            let deadline = ContinuousClock.now + .seconds(16)
+            while supervisor != nil && !Task.isCancelled && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        guard !Task.isCancelled else { return false }
+        guard supervisor == nil else {
+            if waitForSupervisor {
+                set(.failed(L10n.text("Zapret is still shutting down. Try Repair again shortly.",
+                                      "Zapret ещё завершает предыдущий запуск. Через несколько секунд повтори починку.")))
+            }
+            return false
+        }
+        guard await restoreSystemRoute(allowInteraction: true) else { return false }
         needsNetworkAuthorization = false
         await releasePort()
+        guard process == nil else {
+            set(.failed(L10n.text("Zapret has not released its local port.", "Zapret ещё не освободил локальный порт.")))
+            return false
+        }
         set(.off)
+        return true
     }
 
     func recordStartupRecoveryFailure(_ error: Error) {
@@ -506,6 +527,12 @@ final class Engine: ObservableObject, Identifiable {
     private func restoreSystemRoute(activationUncertain: Bool = false, allowInteraction: Bool = false) async -> Bool {
         systemRouteReady = false
         routeSession = nil
+        let routePort: Int?
+        if case .valid(_, let savedPort) = SystemSOCKS.backupStatus {
+            routePort = savedPort
+        } else {
+            routePort = lastRoutedPort ?? Int(port)
+        }
         var problem: String?
         do { try await NetworkAccess.restore(allowInteraction: allowInteraction) }
         catch {
@@ -513,7 +540,10 @@ final class Engine: ObservableObject, Identifiable {
             problem = error.localizedDescription
         }
 
-        guard let number = Int(port) else { return false }
+        guard let number = routePort else {
+            if let problem { set(.failed(problem)) }
+            return problem == nil
+        }
         if (activationUncertain || problem != nil), process?.isRunning == true,
            !SystemSOCKS.isActive(port: number) {
             // An interrupted helper operation can still propagate to the dynamic store.
@@ -521,7 +551,7 @@ final class Engine: ObservableObject, Identifiable {
         }
         let released = await NetworkAccess.waitForRouteRelease(
             active: { SystemSOCKS.isActive(port: number) },
-            listenerRunning: { self.process?.isRunning == true },
+            listenerRunning: { allowInteraction || self.process?.isRunning == true },
             onPending: {
                 self.record(L10n.text("Waiting for macOS to restore the network route…",
                                       "Ждём восстановления сетевого маршрута macOS…"))

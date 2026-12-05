@@ -64,7 +64,7 @@ swiftc -swift-version 6 -target arm64-apple-macosx13.0 -module-cache-path "$work
 swiftc -swift-version 6 -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
     Sources/L10n.swift Sources/SystemSOCKS.swift Sources/NetworkAccess.swift Sources/NetworkApproval.swift \
     Sources/TelegramSecret.swift Sources/TelegramApplication.swift Sources/Profiles.swift Sources/Engine.swift \
-    Sources/AutoRepair.swift Scripts/test-auto-repair.swift -o "$work/test-auto-repair"
+    -D AUTO_REPAIR_TEST Sources/AutoRepair.swift Scripts/test-auto-repair.swift -o "$work/test-auto-repair"
 "$work/test-auto-repair"
 helpers="$stage/Contents/Helpers"
 daemons="$stage/Contents/Library/LaunchDaemons"

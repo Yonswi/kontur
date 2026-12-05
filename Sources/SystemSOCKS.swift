@@ -170,23 +170,27 @@ enum SystemSOCKS {
         return primaryServices().filter { seen.insert($0).inserted }
     }
 
-    static func primaryVPNInterface() -> String? {
+    static func primaryVPNRoute() -> (interface: String, serviceID: String?)? {
         for family in ["IPv4", "IPv6"] {
             let key = "State:/Network/Global/" + family
             guard let global = SCDynamicStoreCopyValue(nil, key as CFString) as? [String: Any],
                   let iface = global["PrimaryInterface"] as? String else { continue }
             if iface.hasPrefix("utun") || iface.hasPrefix("ppp") || iface.hasPrefix("ipsec") {
-                guard let service = global["PrimaryService"] as? String else { return iface }
+                guard let service = global["PrimaryService"] as? String else { return (iface, nil) }
                 if SCDynamicStoreCopyValue(nil, "Setup:/Network/Service/\(service)/Interface" as CFString) == nil {
-                    return iface
+                    return (iface, service)
                 }
                 if let svcIP = SCDynamicStoreCopyValue(nil, "State:/Network/Service/\(service)/\(family)" as CFString) as? [String: Any],
                    (svcIP["OverridePrimary"] as? NSNumber)?.boolValue == true {
-                    return iface
+                    return (iface, service)
                 }
             }
         }
         return nil
+    }
+
+    static func primaryVPNInterface() -> String? {
+        primaryVPNRoute()?.interface
     }
 
     static func isVPNPrimary() -> Bool {

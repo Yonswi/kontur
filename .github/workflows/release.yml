@@ -1,0 +1,101 @@
+name: Publish Kontur release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kontur-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'Yonswi/kontur' && startsWith(github.event.head_commit.message, 'Release Kontur ')
+    runs-on: macos-15
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          version="$(plutil -extract CFBundleShortVersionString raw Scripts/Info.plist)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "${COMMIT_MESSAGE%%$'\n'*}" == "Release Kontur $version" ]]
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+      - name: Build, test and package
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          runtime_dmg="$RUNNER_TEMP/Kontur-0.6.5.dmg"
+          curl --proto '=https' --proto-redir '=https' -fLsS --max-time 120 \
+            https://github.com/Yonswi/kontur/releases/download/v0.6.5/Kontur-0.6.5.dmg -o "$runtime_dmg"
+          printf '%s  %s\n' 56c54839aac1baeb48206b578c6cd9a2977cb45c00aa84c7cee29ceac08f789b "$runtime_dmg" | shasum -a 256 -c
+          mount="$RUNNER_TEMP/kontur-runtime"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$runtime_dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          export KONTUR_TG_PYTHON_ROOT="$mount/Kontur.app/Contents/Resources/TG/Python"
+          export KONTUR_TG_WHEEL_TREE="$mount/Kontur.app/Contents/Resources/TG/Modules"
+          Scripts/build.sh
+          mkdir release
+          Scripts/package-dmg.sh dist/Kontur.app "$PWD/release/Kontur-$VERSION.dmg"
+          scanner_archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl --proto '=https' --proto-redir '=https' -fLsS --max-time 120 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_darwin_arm64.tar.gz -o "$scanner_archive"
+          printf '%s  %s\n' b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5 "$scanner_archive" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/kontur-tools"
+          tar -xzf "$scanner_archive" -C "$RUNNER_TEMP/kontur-tools" gitleaks
+          PATH="$RUNNER_TEMP/kontur-tools:$PATH" Scripts/package-public-source.sh "release/Kontur-$VERSION-source.zip"
+          awk -v version="$VERSION" '
+            /^## Русский$/ { russian=1 }
+            /^### / {
+              if (notes) exit
+              if (russian && $2 == version) notes=1
+              next
+            }
+            notes { print }
+          ' CHANGELOG.md > release/notes.md
+          grep -q '^-' release/notes.md
+          printf '\nApple Silicon (arm64), macOS 13+. Сборка подписана ad-hoc. Контрольные суммы в приложенном файле SHA-256.\n' >> release/notes.md
+          cd release
+          shasum -a 256 "Kontur-$VERSION.dmg" "Kontur-$VERSION-source.zip" > "Kontur-$VERSION.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kontur-release
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kontur-release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          shasum -a 256 -c "Kontur-$VERSION.sha256"
+          tag="v$VERSION"
+          ref="repos/$GITHUB_REPOSITORY/git/ref/tags/$tag"
+          target="$(gh api "$ref" --jq .object.sha 2>/dev/null || true)"
+          if [[ -z "$target" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+            target="$(gh api "$ref" --jq .object.sha)"
+          fi
+          [[ "$target" == "$GITHUB_SHA" ]]
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Kontur $VERSION" --notes-file notes.md \
+            "Kontur-$VERSION.dmg" "Kontur-$VERSION-source.zip" "Kontur-$VERSION.sha256"
