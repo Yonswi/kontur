@@ -13,6 +13,12 @@ final class ProxySwitchButton: NSButton {
     private var position: ProxySwitchPosition = .off
     private var failed = false
 
+    override var isEnabled: Bool {
+        didSet {
+            render(animated: false)
+        }
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         title = ""
@@ -21,9 +27,19 @@ final class ProxySwitchButton: NSButton {
         layer?.addSublayer(track)
         layer?.addSublayer(thumb)
         setAccessibilityRole(.checkBox)
+        setAccessibilitySubrole(.switch)
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override var focusRingMaskBounds: NSRect {
+        bounds.insetBy(dx: 1, dy: 2)
+    }
+
+    override func drawFocusRingMask() {
+        let rail = bounds.insetBy(dx: 1, dy: 2)
+        NSBezierPath(roundedRect: rail, xRadius: rail.height / 2, yRadius: rail.height / 2).fill()
+    }
 
     override func layout() {
         super.layout()
@@ -39,7 +55,7 @@ final class ProxySwitchButton: NSButton {
         let changed = self.position != position || self.failed != failed
         self.position = position
         self.failed = failed
-        setAccessibilityValue(NSNumber(value: position == .waiting ? -1 : position == .on ? 1 : 0))
+        setAccessibilityValue(NSNumber(value: position == .waiting ? 2 : position == .on ? 1 : 0))
         render(animated: changed && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 
@@ -60,6 +76,7 @@ final class ProxySwitchButton: NSButton {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        layer?.opacity = isEnabled ? 1.0 : 0.42
         track.frame = rail
         track.cornerRadius = rail.height / 2
         track.backgroundColor = trackBg

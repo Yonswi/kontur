@@ -1,5 +1,7 @@
+import CryptoKit
 import Darwin
 import Foundation
+import Security
 import ServiceManagement
 
 @MainActor
@@ -10,56 +12,221 @@ enum NetworkAccess {
 
     static let service = SMAppService.daemon(plistName: "local.kontur.network.plist")
     private static let transport = NetworkLeaseTransport()
-    private static let daemonBrokenFingerprintKey = "network.daemonBrokenFingerprint"
     static let preferDirectKey = "network.preferDirect"
 
     static let installationURL = URL(fileURLWithPath: "/Applications/Kontur.app")
+    static let installedDaemonURL = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/local.kontur.network")
+    static let installedPlistURL = URL(fileURLWithPath: "/Library/LaunchDaemons/local.kontur.network.plist")
     static var isInstalled: Bool { isCanonical(bundle: Bundle.main.bundleURL) }
+
+    static var expectedDaemonSHA256: String? {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "KonturNetworkDaemonSHA256") as? String,
+              raw.count == 64,
+              raw.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            return nil
+        }
+        return raw
+    }
+
+    static var currentAppCDHash: String? {
+        var code: SecCode?
+        guard SecCodeCopySelf(SecCSFlags(), &code) == errSecSuccess, let code else { return nil }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, SecCSFlags(), &staticCode) == errSecSuccess, let staticCode else { return nil }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(
+            staticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &info
+        ) == errSecSuccess,
+        let dict = info as? [String: Any],
+        let unique = dict[kSecCodeInfoUnique as String] as? Data,
+        unique.count == 20 else {
+            return nil
+        }
+        return unique.map { String(format: "%02x", $0) }.joined()
+    }
+
     static var hasPackagedService: Bool {
         FileManager.default.isExecutableFile(atPath: Bundle.main.bundleURL
             .appendingPathComponent("Contents/Helpers/KonturNetworkDaemon").path)
+            && expectedDaemonSHA256 != nil
+    }
+
+    static var isHelperInstalledForCurrentBuild: Bool {
+        guard hasPackagedService,
+              let expectedCDHash = currentAppCDHash,
+              let expectedSHA = expectedDaemonSHA256,
+              FileManager.default.isExecutableFile(atPath: installedDaemonURL.path),
+              let plistData = try? Data(contentsOf: installedPlistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+              let args = plist["ProgramArguments"] as? [String],
+              args == [installedDaemonURL.path, expectedCDHash],
+              let installedData = try? Data(contentsOf: installedDaemonURL) else {
+            return false
+        }
+        let digest = SHA256.hash(data: installedData).map { String(format: "%02x", $0) }.joined()
+        return digest == expectedSHA
     }
 
     private(set) static var legacyRetirementError: String?
 
     static func retireLegacyService() async {
-        guard isInstalled, !hasPackagedService else { return }
-        do {
-            try await service.unregister()
-            legacyRetirementError = nil
-        } catch let error as NSError {
-            // The Swift constant for the modern domain was added after macOS 13.
-            let serviceError = error.domain == "SMAppServiceErrorDomain" || error.domain == "kSMErrorDomainFramework"
-            if serviceError && error.code == Int(kSMErrorJobNotFound) {
+        guard isInstalled else { return }
+        if service.status == .enabled || service.status == .requiresApproval {
+            do {
+                try await service.unregister()
                 legacyRetirementError = nil
-            } else {
-                legacyRetirementError = L10n.text("Could not remove the previous network service: ",
-                                                  "Не удалось удалить прежнюю сетевую службу: ") + error.localizedDescription
+            } catch let error as NSError {
+                let serviceError = error.domain == "SMAppServiceErrorDomain" || error.domain == "kSMErrorDomainFramework"
+                if serviceError && error.code == Int(kSMErrorJobNotFound) {
+                    legacyRetirementError = nil
+                } else {
+                    legacyRetirementError = nil
+                }
             }
         }
     }
 
-    private(set) static var activeMode: RouteMode = .none
-    private static var daemonBrokenInMemory = false
-    static var daemonBrokenForBuild: Bool {
-        if daemonBrokenInMemory { return true }
-        guard let currentFP = currentDaemonFingerprint() else { return false }
-        return UserDefaults.standard.string(forKey: daemonBrokenFingerprintKey) == currentFP
+    static func installPrivilegedHelper() async throws {
+        guard isInstalled else {
+            throw Failure(L10n.text("Move Kontur to Applications and open it from there", "Перемести Kontur в папку «Программы» и открой оттуда"))
+        }
+        guard hasPackagedService,
+              let cdhash = currentAppCDHash,
+              let expectedSHA = expectedDaemonSHA256 else {
+            throw Failure(L10n.text("The bundled network helper is missing", "Встроенная сетевая служба отсутствует"))
+        }
+        let daemonSource = installationURL.appendingPathComponent("Contents/Helpers/KonturNetworkDaemon").path
+        let daemonDest = installedDaemonURL.path
+        let plistDest = installedPlistURL.path
+        let plistContent = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+        \t<key>Label</key>
+        \t<string>local.kontur.network</string>
+        \t<key>MachServices</key>
+        \t<dict>
+        \t\t<key>local.kontur.network</key>
+        \t\t<true/>
+        \t</dict>
+        \t<key>ProgramArguments</key>
+        \t<array>
+        \t\t<string>\(daemonDest)</string>
+        \t\t<string>\(cdhash)</string>
+        \t</array>
+        \t<key>RunAtLoad</key>
+        \t<true/>
+        </dict>
+        </plist>
+        """
+
+        try await Task.detached(priority: .userInitiated) {
+            let shell = """
+            set -e
+            /bin/mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons
+            tmp_daemon="$(/usr/bin/mktemp /Library/PrivilegedHelperTools/.kontur.daemon.XXXXXX)"
+            tmp_plist="$(/usr/bin/mktemp /Library/LaunchDaemons/.kontur.plist.XXXXXX)"
+            trap '/bin/rm -f "$tmp_daemon" "$tmp_plist"' EXIT
+            /bin/cp '\(daemonSource)' "$tmp_daemon"
+            /usr/sbin/chown root:wheel "$tmp_daemon"
+            /bin/chmod 700 "$tmp_daemon"
+            actual_sha="$(/usr/bin/shasum -a 256 "$tmp_daemon" | /usr/bin/awk '{print $1}')"
+            [ "$actual_sha" = "\(expectedSHA)" ]
+            /usr/bin/codesign --verify --strict "$tmp_daemon"
+            /bin/chmod 755 "$tmp_daemon"
+            /bin/mv -f "$tmp_daemon" '\(daemonDest)'
+            /bin/cat <<'KONTUR_PLIST' > "$tmp_plist"
+            \(plistContent)
+            KONTUR_PLIST
+            /usr/sbin/chown root:wheel "$tmp_plist"
+            /bin/chmod 644 "$tmp_plist"
+            /bin/mv -f "$tmp_plist" '\(plistDest)'
+            /bin/launchctl bootout system/local.kontur.network 2>/dev/null || true
+            /bin/launchctl bootstrap system '\(plistDest)'
+            """
+            let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let script = "do shell script \"\(escaped)\" with administrator privileges"
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", script]
+            let errPipe = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = errPipe
+            try proc.run()
+            try? errPipe.fileHandleForWriting.close()
+            let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            try? errPipe.fileHandleForReading.close()
+            proc.waitUntilExit()
+            if proc.terminationStatus != 0 {
+                if errText.contains("-128") || errText.lowercased().contains("cancel") {
+                    throw SystemSOCKS.Failure("Authorization was canceled", "Авторизация отменена")
+                }
+                throw Failure(L10n.text("Could not install the Kontur network service", "Не удалось установить сетевую службу Kontur"))
+            }
+        }.value
+
+        resetDaemonFallback()
     }
+
+    static func uninstallPrivilegedHelper() async throws {
+        let daemonDest = installedDaemonURL.path
+        let plistDest = installedPlistURL.path
+        try await Task.detached(priority: .userInitiated) {
+            let shell = [
+                "/bin/launchctl bootout system/local.kontur.network 2>/dev/null || true",
+                "/bin/rm -f '\(plistDest)' '\(daemonDest)'",
+            ].joined(separator: " && ")
+            let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let script = "do shell script \"\(escaped)\" with administrator privileges"
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", script]
+            let errPipe = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = errPipe
+            try proc.run()
+            try? errPipe.fileHandleForWriting.close()
+            let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            try? errPipe.fileHandleForReading.close()
+            proc.waitUntilExit()
+            if proc.terminationStatus != 0 {
+                if errText.contains("-128") || errText.lowercased().contains("cancel") {
+                    throw SystemSOCKS.Failure("Authorization was canceled", "Авторизация отменена")
+                }
+                throw Failure(L10n.text("Could not remove the Kontur network service", "Не удалось удалить сетевую службу Kontur"))
+            }
+        }.value
+    }
+
+    private(set) static var activeMode: RouteMode = .none
+
+    static func adoptDirectRoute() {
+        activeMode = .direct
+    }
+
+    private static var daemonBrokenInMemory = false
+    static var daemonBrokenForBuild: Bool { daemonBrokenInMemory }
+
+    static var prefersDirectMode: Bool {
+        !hasPackagedService || UserDefaults.standard.bool(forKey: preferDirectKey)
+    }
+
     static var usingDirectMode: Bool {
-        !hasPackagedService || daemonBrokenForBuild || activeMode == .direct || UserDefaults.standard.bool(forKey: preferDirectKey)
+        !isHelperInstalledForCurrentBuild || daemonBrokenForBuild || activeMode == .direct || UserDefaults.standard.bool(forKey: preferDirectKey)
     }
 
     private static func markDaemonBroken() {
         daemonBrokenInMemory = true
-        if let currentFP = currentDaemonFingerprint() {
-            UserDefaults.standard.set(currentFP, forKey: daemonBrokenFingerprintKey)
-        }
     }
 
     static func resetDaemonFallback() {
         daemonBrokenInMemory = false
-        UserDefaults.standard.removeObject(forKey: daemonBrokenFingerprintKey)
+        UserDefaults.standard.removeObject(forKey: "network.daemonBrokenFingerprint")
         UserDefaults.standard.removeObject(forKey: preferDirectKey)
     }
 
@@ -94,18 +261,21 @@ enum NetworkAccess {
             return
         }
 
-        if !allowInteraction && service.status == .enabled && !SystemSOCKS.hasBackup {
+        if isHelperInstalledForCurrentBuild && !SystemSOCKS.hasBackup {
             UserDefaults.standard.removeObject(forKey: preferDirectKey)
         }
-        let preferDirect = UserDefaults.standard.bool(forKey: preferDirectKey)
+        var preferDirect = UserDefaults.standard.bool(forKey: preferDirectKey)
+        if !isHelperInstalledForCurrentBuild && allowInteraction && !preferDirect {
+            try await installPrivilegedHelper()
+            preferDirect = false
+        }
         let usedDaemon = try await enableWithFallback(
             tryDaemon: {
-                guard !preferDirect, !daemonBrokenForBuild, service.status == .enabled else {
+                guard !preferDirect, !daemonBrokenForBuild, isHelperInstalledForCurrentBuild else {
                     throw Failure(L10n.text("The Kontur network service did not respond", "Сетевая служба Kontur не ответила"))
                 }
-                let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/KonturNetworkClient")
                 do {
-                    try await transport.enable(port: port, executable: executable, disconnected: disconnected)
+                    try await transport.enable(port: port, disconnected: disconnected)
                 } catch {
                     if isDaemonInfrastructureFailure(error) { markDaemonBroken() }
                     throw error
@@ -119,6 +289,9 @@ enum NetworkAccess {
             isDaemonFailure: isDaemonInfrastructureFailure
         )
         activeMode = usedDaemon ? .daemon : .direct
+        if usedDaemon {
+            SystemSOCKS.clearUserBackupRecord()
+        }
     }
 
     static func enableWithFallback(
@@ -139,11 +312,36 @@ enum NetworkAccess {
     static func restore(allowInteraction: Bool = false) async throws {
         let mode = activeMode
         if mode == .daemon {
-            try await transport.restore()
-            activeMode = .none
+            do {
+                let restoredViaDaemon = try await transport.restore()
+                activeMode = .none
+                if !restoredViaDaemon && allowInteraction {
+                    try await Task.detached(priority: .userInitiated) {
+                        if SystemSOCKS.detectConflictingProxies() != nil {
+                            try SystemSOCKS.forceResetStaleBackup(allowInteraction: true)
+                        }
+                    }.value
+                }
+            } catch {
+                activeMode = .none
+                if allowInteraction {
+                    try await Task.detached(priority: .userInitiated) {
+                        try SystemSOCKS.forceResetStaleBackup(allowInteraction: true)
+                    }.value
+                } else {
+                    throw error
+                }
+            }
         } else if mode == .direct || SystemSOCKS.hasBackup {
             try await Task.detached(priority: .userInitiated) {
                 try SystemSOCKS.restore(allowInteraction: allowInteraction)
+            }.value
+            activeMode = .none
+        } else if allowInteraction {
+            try await Task.detached(priority: .userInitiated) {
+                if SystemSOCKS.detectConflictingProxies() != nil {
+                    try SystemSOCKS.forceResetStaleBackup(allowInteraction: true)
+                }
             }.value
             activeMode = .none
         } else {
@@ -173,15 +371,6 @@ enum NetworkAccess {
         return prefixes.contains { message.hasPrefix($0) }
     }
 
-    private static func currentDaemonFingerprint() -> String? {
-        let daemonURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/KonturNetworkDaemon")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: daemonURL.path),
-              let size = attrs[.size] as? NSNumber else { return nil }
-        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
-        return "\(build):\(size.intValue):\(Int(mtime))"
-    }
-
     static func waitForRouteRelease(
         active: () -> Bool, listenerRunning: () -> Bool, onPending: () -> Void,
         graceChecks: Int = 0, maxWaits: Int? = nil,
@@ -204,38 +393,7 @@ enum NetworkAccess {
         return !active()
     }
 
-    nonisolated static func expect(_ expected: String, from output: FileHandle,
-                       timeout: Duration = .seconds(3)) throws {
-        let deadline = ContinuousClock.now + timeout
-        var response = Data()
-        var buffer = [UInt8](repeating: 0, count: 512)
-        while response.count < 4096 && ContinuousClock.now < deadline {
-            var descriptor = pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0)
-            let result = poll(&descriptor, 1, 50)
-            if result < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            guard result > 0 else { continue }
-            // The helper keeps stdout open after READY while it waits for a restore request.
-            let capacity = min(buffer.count, 4096 - response.count)
-            let count = buffer.withUnsafeMutableBytes {
-                Darwin.read(descriptor.fd, $0.baseAddress, capacity)
-            }
-            if count < 0 && (errno == EINTR || errno == EAGAIN) { continue }
-            guard count > 0 else { break }
-            response.append(contentsOf: buffer.prefix(count))
-            if response.contains(10) { break }
-        }
-        let line = String(decoding: response.prefix { $0 != 10 }, as: UTF8.self)
-        guard response.contains(10) else {
-            throw Failure(L10n.text("The Kontur network service did not respond", "Сетевая служба Kontur не ответила"))
-        }
-        guard line == expected else { throw Failure(localizedHelperError(line)) }
-    }
-
-    nonisolated private static func localizedHelperError(_ helperMessage: String) -> String {
-        // These responses also come from helpers installed by earlier versions of Kontur.
+    nonisolated static func localizedHelperError(_ helperMessage: String) -> String {
         switch helperMessage {
         case "Недопустимый порт SOCKS5":
             return L10n.text("Invalid SOCKS5 port", "Недопустимый порт SOCKS5")
@@ -287,74 +445,238 @@ enum NetworkAccess {
     }
 }
 
+private final class DisconnectBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: @Sendable () -> Void
+    private var armed = false
+    private var pendingFire = false
+    private var expectedClose = false
 
-// The pipe is owned by one worker, and no wait on it runs on the AppKit thread.
-actor NetworkLeaseTransport {
-    private var lease: (job: Process, input: FileHandle, output: FileHandle, port: Int)?
+    init(_ handler: @escaping @Sendable () -> Void) {
+        self.handler = handler
+    }
 
-    func enable(port: Int, executable: URL, disconnected: @escaping @Sendable () -> Void = {}) throws {
-        if let lease, lease.job.isRunning {
-            guard lease.port == port else {
-                throw NetworkAccess.Failure(L10n.text("The network service is using a different port",
-                                                      "Сетевая служба использует другой порт"))
-            }
+    func replaceHandlerIfActive(_ handler: @escaping @Sendable () -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard armed, !expectedClose, !pendingFire else { return false }
+        self.handler = handler
+        return true
+    }
+
+    func arm() {
+        lock.lock()
+        guard !expectedClose else {
+            lock.unlock()
             return
         }
-        clearLease(terminate: false)
-        let job = Process()
-        let input = Pipe()
-        let output = Pipe()
-        job.executableURL = executable
-        job.arguments = [String(port)]
-        job.environment = ["PATH": "/usr/bin:/bin"]
-        job.standardInput = input
-        job.standardOutput = output
-        job.standardError = FileHandle.nullDevice
-        job.terminationHandler = { _ in disconnected() }
-        do {
-            try job.run()
-        } catch {
-            try? input.fileHandleForReading.close()
-            try? input.fileHandleForWriting.close()
-            try? output.fileHandleForReading.close()
-            try? output.fileHandleForWriting.close()
-            throw error
+        armed = true
+        let shouldFire = pendingFire
+        let callback = handler
+        if shouldFire { expectedClose = true }
+        lock.unlock()
+        if shouldFire { callback() }
+    }
+
+    func markExpectedClose() {
+        lock.lock()
+        expectedClose = true
+        pendingFire = false
+        lock.unlock()
+    }
+
+    func fireIfUnexpected() {
+        lock.lock()
+        guard !expectedClose else {
+            lock.unlock()
+            return
         }
-        try? input.fileHandleForReading.close()
-        try? output.fileHandleForWriting.close()
-        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        lease = (job, input.fileHandleForWriting, output.fileHandleForReading, port)
+        if !armed {
+            pendingFire = true
+            lock.unlock()
+            return
+        }
+        let callback = handler
+        expectedClose = true
+        lock.unlock()
+        callback()
+    }
+}
+
+private final class XPCOnceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    init(_ continuation: CheckedContinuation<Void, Error>) {
+        self.continuation = continuation
+    }
+
+    func succeed() {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume()
+    }
+
+    func fail(_ error: Error) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(throwing: error)
+    }
+}
+
+// Direct XPC transport owned by the Kontur app binary itself (no standalone CLI client).
+actor NetworkLeaseTransport {
+    private struct ActiveLease {
+        let id: UUID
+        let connection: NSXPCConnection
+        let port: Int
+        let onDisconnect: DisconnectBox
+    }
+
+    private var lease: ActiveLease?
+    private var inFlightRestore: (id: UUID, task: Task<Void, Error>)?
+
+    func enable(port: Int, disconnected: @escaping @Sendable () -> Void = {}) async throws {
+        while let pending = inFlightRestore {
+            _ = try? await pending.task.value
+        }
+        if let lease {
+            if lease.port == port && lease.onDisconnect.replaceHandlerIfActive(disconnected) {
+                return
+            }
+            try await restore()
+        }
+        clearLease()
+
+        let leaseID = UUID()
+        let connection = NSXPCConnection(machServiceName: konturNetworkServiceName, options: .privileged)
+        connection.remoteObjectInterface = NSXPCInterface(with: KonturNetworkService.self)
+        let disconnectBox = DisconnectBox(disconnected)
+        connection.invalidationHandler = { [weak self] in
+            disconnectBox.fireIfUnexpected()
+            Task { await self?.dropIfMatching(leaseID) }
+        }
+        connection.interruptionHandler = { [weak self] in
+            disconnectBox.fireIfUnexpected()
+            Task { await self?.dropIfMatching(leaseID) }
+        }
+        connection.resume()
+        lease = ActiveLease(id: leaseID, connection: connection, port: port, onDisconnect: disconnectBox)
+
         do {
-            try NetworkAccess.expect("READY", from: output.fileHandleForReading)
+            try await callXPC(connection: connection, timeout: .seconds(3)) { proxy, finish in
+                proxy.enable(port) { problem in
+                    finish(problem)
+                }
+            }
+            guard lease?.id == leaseID else {
+                disconnectBox.markExpectedClose()
+                if inFlightRestore?.id != leaseID {
+                    connection.invalidate()
+                }
+                throw NetworkAccess.Failure(L10n.text(
+                    "Lost connection to the network service",
+                    "Связь с сетевой службой потеряна"
+                ))
+            }
+            disconnectBox.arm()
         } catch {
-            clearLease(terminate: true)
+            disconnectBox.markExpectedClose()
+            if inFlightRestore?.id != leaseID {
+                connection.invalidate()
+            }
+            clearLease(matching: leaseID)
             throw error
         }
     }
 
-    func restore() throws {
-        guard let current = lease else { return }
-        do {
-            try current.input.write(contentsOf: Data([10]))
-        } catch {
-            clearLease(terminate: true)
-            throw NetworkAccess.Failure(L10n.text("Lost connection to the network service", "Связь с сетевой службой потеряна"))
+    @discardableResult
+    func restore() async throws -> Bool {
+        if let pending = inFlightRestore {
+            try await pending.task.value
+            return true
         }
-        do {
-            try NetworkAccess.expect("RESTORED", from: current.output)
-            clearLease(terminate: false)
-        } catch {
-            // Disconnect so the daemon can recover even if its reply was lost.
-            clearLease(terminate: true)
-            throw error
-        }
-    }
-
-    private func clearLease(terminate: Bool) {
-        guard let current = lease else { return }
+        guard let current = lease else { return false }
         lease = nil
-        if terminate && current.job.isRunning { current.job.terminate() }
-        try? current.input.close()
-        try? current.output.close()
+        current.onDisconnect.markExpectedClose()
+        let task = Task<Void, Error> {
+            defer {
+                current.connection.invalidate()
+                if self.inFlightRestore?.id == current.id {
+                    self.inFlightRestore = nil
+                }
+            }
+            try await self.callXPC(connection: current.connection, timeout: .seconds(3)) { proxy, finish in
+                proxy.restore { problem in
+                    finish(problem)
+                }
+            }
+        }
+        inFlightRestore = (current.id, task)
+        try await task.value
+        return true
+    }
+
+    private func dropIfMatching(_ id: UUID) {
+        guard let current = lease, current.id == id else { return }
+        lease = nil
+        current.connection.invalidate()
+    }
+
+    private func clearLease(matching id: UUID? = nil) {
+        guard let current = lease else { return }
+        if let id, current.id != id { return }
+        lease = nil
+        current.onDisconnect.markExpectedClose()
+        current.connection.invalidate()
+    }
+
+    private func callXPC(
+        connection: NSXPCConnection,
+        timeout: Duration,
+        _ invoke: @escaping @Sendable (KonturNetworkService, @escaping @Sendable (String?) -> Void) -> Void
+    ) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let gate = XPCOnceGate(continuation)
+            let timer = Task.detached {
+                do {
+                    try await Task.sleep(for: timeout)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                gate.fail(NetworkAccess.Failure(L10n.text(
+                    "The Kontur network service did not respond",
+                    "Сетевая служба Kontur не ответила"
+                )))
+            }
+            let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+                gate.fail(NetworkAccess.Failure(L10n.text(
+                    "Could not connect to the Kontur network service: ",
+                    "Нет связи с сетевой службой Kontur: "
+                ) + error.localizedDescription))
+                timer.cancel()
+            } as? KonturNetworkService
+            guard let proxy else {
+                gate.fail(NetworkAccess.Failure(L10n.text(
+                    "The network service is unavailable",
+                    "Сетевая служба недоступна"
+                )))
+                timer.cancel()
+                return
+            }
+            invoke(proxy) { problem in
+                if let problem {
+                    gate.fail(NetworkAccess.Failure(NetworkAccess.localizedHelperError(problem)))
+                } else {
+                    gate.succeed()
+                }
+                timer.cancel()
+            }
+        }
     }
 }

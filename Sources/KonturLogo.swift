@@ -221,5 +221,6 @@ struct KonturIconView: View {
             .resizable()
             .interpolation(.high)
             .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }

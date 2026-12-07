@@ -74,7 +74,6 @@ done
 cp Vendor/tg-runtime-notices/*.txt "$stage/Notices/"
 cp "$stage/Python/lib/python3.12/LICENSE.txt" "$stage/Notices/CPython.txt"
 cp Scripts/tg-bootstrap.py "$stage/Resources/bootstrap.py"
-cp Scripts/tg-probe.py "$stage/Resources/probe.py"
 help_out="$("$python" -I -S -B "$stage/Resources/bootstrap.py" "$stage" --help 2>&1)"
 grep -q MTProto <<< "$help_out"
 mv "$stage" "$output"

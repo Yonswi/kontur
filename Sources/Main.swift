@@ -20,6 +20,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var localClickMonitor: Any?
     private var globalClickMonitor: Any?
     private var spaceObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
     private var anchorTimer: Timer?
     private var returnToRepair = false
     private var instanceLock: Int32 = -1
@@ -87,17 +89,51 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = hosting
         _ = repair
 
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        sleepObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.engines.forEach { $0.handleSystemSleep() }
+            }
+        }
+        wakeObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.engines.forEach { $0.handleSystemWake() }
+            }
+        }
+
         let arguments = ProcessInfo.processInfo.arguments
         let resumingUpdate = arguments.contains("--resume-update")
         let resumingSetup = NetworkAccess.isInstalled && arguments.contains(Self.resumeZapret)
         Task { @MainActor in
             await NetworkAccess.retireLegacyService()
             var canStartZapret = true
+            let zapretEngine = engines.first { $0.kind == .zapret }
             do {
                 try await NetworkAccess.restore()
             } catch {
-                canStartZapret = false
-                engines.first { $0.kind == .zapret }?.recordStartupRecoveryFailure(error)
+                if error is SystemSOCKS.AuthorizationRequired,
+                   case .valid(_, let savedPort) = SystemSOCKS.backupStatus,
+                   SystemSOCKS.isConfiguredInPreferences(port: savedPort),
+                   let zapretEngine {
+                    if (!resumingUpdate && zapretEngine.autostart) || resumingSetup {
+                        // Adopt the already-configured SOCKS5 route so internet works immediately without Touch ID.
+                        zapretEngine.port = String(savedPort)
+                    } else {
+                        do {
+                            try await NetworkAccess.restore(allowInteraction: true)
+                        } catch {
+                            canStartZapret = false
+                            zapretEngine.recordStartupRecoveryFailure(error)
+                        }
+                    }
+                } else {
+                    canStartZapret = false
+                    zapretEngine?.recordStartupRecoveryFailure(error)
+                }
             }
             guard !quitting else { return }
             for engine in engines {
@@ -311,7 +347,6 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let networkGuide {
             networkGuide.level = installed ? .floating : .normal
             presentOnActiveSpace(networkGuide)
-            if installed { SMAppService.openSystemSettingsLoginItems() }
             return
         }
         let window = NSPanel(
@@ -330,7 +365,6 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             done: { [weak window] in window?.close() }))
         networkGuide = window
         presentOnActiveSpace(window)
-        if installed { SMAppService.openSystemSettingsLoginItems() }
     }
 
     private func installAndContinue() {
@@ -362,12 +396,12 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             alert.addButton(withTitle: L10n.text("Copy Link", "Скопировать ссылку"))
             alert.addButton(withTitle: L10n.text("Close", "Закрыть"))
             NSApp.activate(ignoringOtherApps: true)
-            if alert.runModal() == .alertFirstButtonReturn { copy(link.absoluteString) }
+            if alert.runModal() == .alertFirstButtonReturn { copy(link.absoluteString, sensitive: true) }
         }
     }
 
     @objc private func copyTelegramLink() {
-        if let link = engines.first(where: { $0.kind == .telegram })?.proxyLink { copy(link.absoluteString) }
+        if let link = engines.first(where: { $0.kind == .telegram })?.proxyLink { copy(link.absoluteString, sensitive: true) }
     }
 
     @objc private func copySOCKSAddress() {
@@ -376,14 +410,21 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func copy(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+    private func copy(_ value: String, sensitive: Bool = false) {
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(value, forType: .string)
+        if sensitive {
+            board.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+            board.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        }
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         if instanceLock >= 0 { close(instanceLock) }
         if let pendingUpdate {
             let helper = Process()
@@ -423,11 +464,22 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         .frame(width: 420, height: min(475, max(260, availableHeight - 36)))))
     }
 
-    private func stopEnginesForExit() async throws {
-        if SystemSOCKS.hasBackup && !engines.contains(where: { $0.kind == .zapret && $0.busy }) {
-            try await NetworkAccess.restore()
+    private func stopEnginesForExit(allowInteraction: Bool = false) async throws {
+        if let zapret = engines.first(where: { $0.kind == .zapret }),
+           zapret.busy, !zapret.requested {
+            let routeRemains = SystemSOCKS.hasBackup
+                || (Int(zapret.port).map { SystemSOCKS.isActive(port: $0) || SystemSOCKS.isConfiguredInPreferences(port: $0) } ?? false)
+            if routeRemains {
+                guard await zapret.restoreNetworkForRepair(waitForSupervisor: true, allowInteraction: allowInteraction) else {
+                    throw AppInstallation.Failure(L10n.text("The system proxy route has not been restored.",
+                                                            "Настройки системного прокси ещё не восстановлены."))
+                }
+            }
         }
-        for engine in engines { engine.stop() }
+        if SystemSOCKS.hasBackup && !engines.contains(where: { $0.kind == .zapret && $0.busy }) {
+            try await NetworkAccess.restore(allowInteraction: allowInteraction)
+        }
+        for engine in engines { engine.stop(allowNetworkInteraction: allowInteraction) }
         let deadline = ContinuousClock.now + .seconds(15)
         while engines.contains(where: \.busy) && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(50))
@@ -448,7 +500,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         quitting = true
         Task { @MainActor in
             do {
-                try await stopEnginesForExit()
+                try await stopEnginesForExit(allowInteraction: true)
                 sender.reply(toApplicationShouldTerminate: true)
             } catch {
                 quitting = false
@@ -495,8 +547,8 @@ struct MenuDashboard: View {
                 } else if repair.dismissedJustNow {
                     PulseRepairDismissedNote()
                 }
-                if SystemSOCKS.hasBackup && !(zapret?.requested ?? false) {
-                    PulseRestoreButton(action: restoreNetwork)
+                if let zapret {
+                    PulseRestoreSection(zapret: zapret, action: restoreNetwork)
                 }
             }
             .padding(.horizontal, 12)
@@ -574,6 +626,7 @@ private struct PulseZapretCard: View {
 
     private var dotStatus: LiveStatusDotView.Status {
         if isFailed { return .failed }
+        if engine.vpnActive { return .off }
         if engine.waitingForApproval || engine.needsInstallation || engine.selecting || applyingSystemRoute || engine.state == .starting || engine.state == .stopping {
             return .busy
         }
@@ -584,6 +637,7 @@ private struct PulseZapretCard: View {
     }
 
     private var tagText: String {
+        if engine.vpnActive { return L10n.text("VPN active", "Активен VPN") }
         if engine.waitingForApproval { return L10n.text("Waiting for approval", "Ждём разрешение") }
         if engine.needsInstallation { return L10n.text("Setup needed", "Нужна установка") }
         if isFailed { return L10n.text("Unavailable", "Не работает") }
@@ -618,8 +672,11 @@ private struct PulseZapretCard: View {
     }
 
     private var errorOrSetupMessage: String? {
+        if engine.vpnActive {
+            return L10n.text("VPN is active — Zapret cannot start", "Активен VPN — Zapret не может запуститься")
+        }
         if engine.waitingForApproval {
-            return L10n.text("Allow Kontur in Login Items", "Разреши Kontur в «Объектах входа»")
+            return L10n.text("Confirm network service with Touch ID", "Подтверди сетевую службу через Touch ID")
         }
         if engine.needsInstallation {
             return L10n.text("Move Kontur to Applications", "Установи Kontur в «Программы»")
@@ -655,30 +712,34 @@ private struct PulseZapretCard: View {
                 if let notice = errorOrSetupMessage {
                     Text(notice)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(isFailed ? Color.red : Color.orange)
+                        .foregroundStyle(isFailed ? AnyShapeStyle(Color.red) : (engine.vpnActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.orange)))
                         .lineLimit(1)
                         .help(notice)
                     Spacer(minLength: 4)
                     if engine.waitingForApproval || engine.needsInstallation {
-                        Button(L10n.text("Setup…", "Настроить…"), action: openNetworkSettings)
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07), in: Capsule())
-                    } else if engine.needsNetworkAuthorization && !SystemSOCKS.hasBackup && !NetworkAccess.hasPackagedService {
-                        Button(L10n.text("Allow…", "Разрешить…"), action: engine.startWithTouchID)
-                            .buttonStyle(.borderless)
-                            .disabled(engine.busy)
-                    } else if engine.needsNetworkAuthorization && !SystemSOCKS.hasBackup {
-                        Menu(L10n.text("Allow…", "Разрешить…")) {
-                            Button(L10n.text("Connect Network Service", "Подключить сетевую службу")) {
-                                engine.startFromMenu(approveService: true, openNetworkSettings: openNetworkSettings)
-                            }
-                            Button(L10n.text("Use Touch ID", "Через Touch ID"), action: engine.startWithTouchID)
+                        Button(action: openNetworkSettings) {
+                            Text(L10n.text("Setup…", "Настроить…"))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07), in: Capsule())
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
+                        .buttonStyle(.plain)
+                    } else if engine.needsNetworkAuthorization && !SystemSOCKS.hasBackup {
+                        Button {
+                            engine.startFromMenu(approveService: true, openNetworkSettings: openNetworkSettings)
+                        } label: {
+                            Text(L10n.text("Allow…", "Разрешить…"))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                         .disabled(engine.busy)
                     } else if isFailed {
                         Button {
@@ -686,6 +747,8 @@ private struct PulseZapretCard: View {
                         } label: {
                             Text(L10n.text("Fix", "Починить"))
                                 .font(.system(size: 10.5, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(Color.red)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
@@ -712,6 +775,7 @@ private struct PulseZapretCard: View {
                                 .background(Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Circle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.text("Diagnose & fix Zapret", "Диагностика и починка Zapret"))
                         .help(L10n.text("Diagnose & fix Zapret", "Диагностика и починка Zapret"))
                     }
                     Button {
@@ -730,6 +794,7 @@ private struct PulseZapretCard: View {
                     .buttonStyle(.plain)
                     .disabled(engine.state != .running || engine.selecting)
                     .opacity(engine.state == .running && !engine.selecting ? 1 : 0.35)
+                    .accessibilityLabel(L10n.text("Switch to next Zapret profile", "Переключить на следующий профиль Zapret"))
                     .help(L10n.text("Switch to next Zapret profile", "Переключить на следующий профиль Zapret"))
                 }
             }
@@ -806,6 +871,8 @@ private struct PulseTelegramCard: View {
                 } label: {
                     Text(L10n.text("Fix", "Починить"))
                         .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(isFailed ? Color.red : Color.orange)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -817,12 +884,15 @@ private struct PulseTelegramCard: View {
                 Button(action: openTelegram) {
                     Text("TG ↗")
                         .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(.primary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3.5)
                         .background(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.065), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("Open MTProto link in Telegram", "Открыть ссылку MTProto в Telegram"))
                 .help(L10n.text("Open MTProto link in Telegram", "Открыть ссылку MTProto в Telegram"))
             }
             EngineSwitch(engine: engine, openNetworkSettings: openNetworkSettings)
@@ -897,6 +967,15 @@ private struct StageDotPill: View {
         }
     }
 
+    private var stateAccessibilityValue: String {
+        switch state {
+        case .idle: L10n.text("Idle", "Неактивно")
+        case .checking: L10n.text("Checking", "Проверка")
+        case .pass: L10n.text("Reachable", "Доступно")
+        case .fail: L10n.text("Unavailable", "Недоступно")
+        }
+    }
+
     var body: some View {
         HStack(spacing: 4) {
             Circle()
@@ -906,6 +985,8 @@ private struct StageDotPill: View {
                 .font(.system(size: 10.5, weight: state == .pass ? .medium : .regular))
                 .foregroundStyle(textColor)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(stateAccessibilityValue)
         .help(detail.isEmpty ? label : detail)
     }
 }
@@ -919,7 +1000,19 @@ private struct DashedHairline: Shape {
     }
 }
 
+private struct PulseRestoreSection: View {
+    @ObservedObject var zapret: Engine
+    let action: @MainActor () -> Void
+
+    var body: some View {
+        if SystemSOCKS.hasBackup && !zapret.requested {
+            PulseRestoreButton(disabled: zapret.busy, action: action)
+        }
+    }
+}
+
 private struct PulseRestoreButton: View {
+    let disabled: Bool
     let action: @MainActor () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
@@ -939,6 +1032,8 @@ private struct PulseRestoreButton: View {
             .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75))
         }
         .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
     }
 }
 
@@ -963,17 +1058,23 @@ private struct PulseRepairBanner: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Button(L10n.text("No", "Нет"), action: dismiss)
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Capsule())
-                    .disabled(repairing)
+                Button(action: dismiss) {
+                    Text(L10n.text("No", "Нет"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(repairing)
                 Button(action: fix) {
                     Text(L10n.text("Fix", "Починить"))
                         .font(.system(size: 10.5, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(tint)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2.5)
@@ -1315,7 +1416,7 @@ struct EngineSwitch: NSViewRepresentable {
         let failed: Bool
         if case .failed = engine.state { failed = true } else { failed = false }
         control.show(engine.waitingForApproval ? .waiting : engine.requested ? .on : .off, failed: failed)
-        control.isEnabled = engine.requested || engine.waitingForApproval || !engine.busy
+        control.isEnabled = !engine.vpnActive && (engine.requested || engine.waitingForApproval || !engine.busy)
     }
 
     @MainActor
@@ -1331,7 +1432,7 @@ struct EngineSwitch: NSViewRepresentable {
         @objc func changed(_ sender: ProxySwitchButton) {
             if engine.requested || engine.waitingForApproval {
                 engine.autostart = false
-                engine.stop()
+                engine.stop(allowNetworkInteraction: true)
             } else {
                 engine.autostart = true
                 engine.startFromMenu(openNetworkSettings: openNetworkSettings)
@@ -1364,15 +1465,18 @@ struct NetworkGuide: View {
                     .font(.title3.weight(.semibold))
             }
             if installed {
-                step(1, L10n.text("In Login Items, find App Background Activity.", "В «Объектах входа» найди раздел «Активность фоновых приложений»."))
-                step(2, L10n.text("Turn on Kontur and confirm if macOS asks for approval.", "Включи переключатель рядом с Kontur и подтверди разрешение macOS."))
-                Text(L10n.text("Zapret will continue starting automatically.", "Zapret продолжит запуск автоматически.")).foregroundStyle(.secondary)
+                Text(L10n.text("Confirm once with Touch ID so Kontur can switch local SOCKS5 automatically without asking again.", "Подтверди один раз через Touch ID, чтобы Kontur сам включал и отключал локальный SOCKS5 без повторных запросов."))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(L10n.text("If Kontur closes or Mac restarts, the background service restores your internet automatically.", "При выходе из Kontur, сбое или перезагрузке Mac служба автоматически вернёт обычные настройки сети."))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(L10n.text("Kontur will reopen from Applications and continue starting Zapret.", "Kontur откроется из папки «Программы» и продолжит включение Zapret."))
                     .fixedSize(horizontal: false, vertical: true)
                 if setup.plan?.action == .replace {
                     Text(L10n.text("Applications contains an older version. Updating will keep your Kontur settings.", "В «Программах» есть более старая версия. Замена сохранит настройки Kontur."))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let error = setup.error {
                     Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -1381,11 +1485,11 @@ struct NetworkGuide: View {
             Spacer(minLength: 0)
             HStack {
                 if installed {
-                    Button(L10n.text("Open Login Items", "Открыть объекты входа")) { SMAppService.openSystemSettingsLoginItems() }
-                    Button(L10n.text("Use Touch ID", "Через Touch ID")) {
+                    Button(L10n.text("Enable Service (Touch ID)", "Подключить службу (Touch ID)")) {
                         done()
-                        engine.startWithTouchID()
+                        engine.startFromMenu(approveService: true, openNetworkSettings: {})
                     }
+                    .keyboardShortcut(.defaultAction)
                     Spacer()
                     Button(L10n.text("Close", "Закрыть"), action: done).keyboardShortcut(.cancelAction)
                 } else {
@@ -1453,13 +1557,6 @@ struct NetworkGuide: View {
             }
         }
     }
-
-    private func step(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text("\(number).").monospacedDigit().foregroundStyle(.secondary)
-            Text(text).fixedSize(horizontal: false, vertical: true)
-        }
-    }
 }
 
 @MainActor
@@ -1469,11 +1566,38 @@ final class LoginState: ObservableObject {
     @Published var networkStatus = NetworkAccess.service.status
     @Published var networkError = NetworkAccess.legacyRetirementError
     @Published var usingDirectMode = NetworkAccess.usingDirectMode
+    @Published var networkBusy = false
 
     func refresh() {
         status = SMAppService.mainApp.status
         networkStatus = NetworkAccess.service.status
         usingDirectMode = NetworkAccess.usingDirectMode
+    }
+}
+
+private struct ZapretNetworkAccessSection: View {
+    @ObservedObject var zapret: Engine
+    @ObservedObject var login: LoginState
+    let authorizeNetwork: () -> Void
+    let unregisterNetwork: () -> Void
+
+    var body: some View {
+        Section(L10n.text("Zapret Network Access", "Сетевой доступ Zapret")) {
+            if NetworkAccess.isHelperInstalledForCurrentBuild && !login.usingDirectMode {
+                Label(L10n.text("Background service active — no Touch ID needed", "Служба активна — Touch ID больше не требуется"), systemImage: "checkmark.circle")
+                Text(L10n.text("Automatically enables and restores local SOCKS5 without repeated prompts.", "Автоматически включает и отключает локальный SOCKS5 без повторных запросов."))
+                    .font(.caption).foregroundStyle(.secondary)
+                Button(L10n.text("Remove Network Service", "Удалить сетевую службу"), action: unregisterNetwork)
+                    .disabled(!NetworkAccess.isInstalled || zapret.busy || login.networkBusy)
+            } else {
+                Button(L10n.text("Enable One-Time Setup (No More Touch ID)…", "Настроить один раз (без Touch ID в будущем)…"), action: authorizeNetwork)
+                    .disabled(!NetworkAccess.isInstalled || zapret.busy || login.networkBusy)
+                Text(L10n.text("Confirm once with Touch ID so Kontur never asks again and always restores internet cleanly.", "Подтверди один раз через Touch ID — больше Kontur не будет спрашивать разрешение и всегда чисто вернёт интернет."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if login.networkBusy { ProgressView().controlSize(.small) }
+            if let error = login.networkError { Text(error).foregroundStyle(.red) }
+        }
     }
 }
 
@@ -1562,37 +1686,13 @@ struct SettingsView: View {
                         if updates.busy { ProgressView().controlSize(.small) }
                         if let message = updates.message { Text(message).font(.caption) }
                     }
-                    Section(L10n.text("Zapret Network Access", "Сетевой доступ Zapret")) {
-                        if login.usingDirectMode {
-                            Label(L10n.text("Direct macOS mode (Touch ID)", "Прямой режим macOS (Touch ID)"), systemImage: "touchid")
-                            Text(L10n.text("If access expires, Kontur offers a separate confirmation button.", "Если разрешение истечёт, Kontur покажет отдельную кнопку подтверждения."))
-                                .font(.caption).foregroundStyle(.secondary)
-                            if NetworkAccess.hasPackagedService {
-                                Button(L10n.text("Reset & Re-register Service", "Сбросить и перерегистрировать службу")) {
-                                    try? NetworkAccess.service.unregister()
-                                    NetworkAccess.resetDaemonFallback()
-                                    authorizeNetwork()
-                                    login.refresh()
-                                }
-                                .disabled(!NetworkAccess.isInstalled ||
-                                          engines.contains { $0.kind == .zapret && $0.busy })
-                            } else if login.networkError != nil || login.networkStatus == .enabled || login.networkStatus == .requiresApproval {
-                                Button(L10n.text("Remove Previous Network Service", "Удалить прежнюю сетевую службу"),
-                                       action: retryLegacyRetirement)
-                            }
-                        } else if login.networkStatus == .enabled {
-                            Label(L10n.text("Service approved", "Служба разрешена"), systemImage: "checkmark.circle")
-                            Button(L10n.text("Unregister Service", "Снять регистрацию службы"), action: unregisterNetwork)
-                                .disabled(!NetworkAccess.isInstalled ||
-                                          engines.contains { $0.kind == .zapret && $0.busy })
-                        } else {
-                            Button(login.networkStatus == .requiresApproval
-                                   ? L10n.text("Open System Settings…", "Открыть системные настройки…")
-                                   : L10n.text("Approve Network Service…", "Разрешить переключение без Touch ID…"), action: authorizeNetwork)
-                            Text(L10n.text("Approve the network service once in macOS. It enables and restores local SOCKS5 settings.", "macOS просит одобрить сетевую службу один раз. Она включает и восстанавливает только настройки локального SOCKS5."))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        if let error = login.networkError { Text(error).foregroundStyle(.red) }
+                    if let zapret = engines.first(where: { $0.kind == .zapret }) {
+                        ZapretNetworkAccessSection(
+                            zapret: zapret,
+                            login: login,
+                            authorizeNetwork: authorizeNetwork,
+                            unregisterNetwork: unregisterNetwork
+                        )
                     }
                     Section(L10n.text("Diagnostics & Auto-Repair", "Диагностика и починка")) {
                         Button {
@@ -1643,31 +1743,27 @@ struct SettingsView: View {
     }
 
     private func authorizeNetwork() {
+        guard !login.networkBusy else { return }
         login.networkError = nil
         guard NetworkAccess.isInstalled else {
             login.networkError = L10n.text("Move Kontur to Applications and open it from there.", "Перемести Kontur в папку «Программы» и открой оттуда.")
             return
         }
-        do {
-            login.networkStatus = try NetworkApproval.request(status: { NetworkAccess.service.status },
-                                                              register: { try NetworkAccess.register() })
-        } catch {
-            login.networkError = error.localizedDescription
-            login.networkStatus = NetworkAccess.service.status
-        }
-        if login.networkStatus == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-    }
-
-    private func retryLegacyRetirement() {
+        login.networkBusy = true
         Task {
-            await NetworkAccess.retireLegacyService()
-            login.networkError = NetworkAccess.legacyRetirementError
-            login.refresh()
+            defer { login.networkBusy = false }
+            do {
+                try await NetworkAccess.installPrivilegedHelper()
+                login.refresh()
+            } catch {
+                login.networkError = error.localizedDescription
+                login.refresh()
+            }
         }
     }
 
     private func unregisterNetwork() {
-        guard NetworkAccess.isInstalled,
+        guard !login.networkBusy, NetworkAccess.isInstalled,
               !engines.contains(where: { $0.kind == .zapret && $0.busy }) else { return }
         login.networkError = nil
         if let zapret = engines.first(where: { $0.kind == .zapret }),
@@ -1677,9 +1773,17 @@ struct SettingsView: View {
                                            "Дождись восстановления сетевых настроек.")
             return
         }
-        do { try NetworkAccess.service.unregister() }
-        catch { login.networkError = error.localizedDescription }
-        login.networkStatus = NetworkAccess.service.status
+        login.networkBusy = true
+        Task {
+            defer { login.networkBusy = false }
+            do {
+                try await NetworkAccess.uninstallPrivilegedHelper()
+                login.refresh()
+            } catch {
+                login.networkError = error.localizedDescription
+                login.refresh()
+            }
+        }
     }
 
     private func changeLogin(_ enabled: Bool) {

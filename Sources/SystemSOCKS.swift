@@ -16,7 +16,7 @@ private final class AuthState: @unchecked Sendable {
         }
     }
 
-    func acquire(allowInteraction: Bool, forceRefresh: Bool) throws -> AuthorizationRef {
+    func withAuthorization<T>(allowInteraction: Bool, forceRefresh: Bool, body: (AuthorizationRef) throws -> T) throws -> T {
         lock.lock()
         defer { lock.unlock() }
         if forceRefresh, let existing = ref {
@@ -47,7 +47,7 @@ private final class AuthState: @unchecked Sendable {
             throw SystemSOCKS.AuthorizationRequired()
         }
         ref = authorization
-        return authorization
+        return try body(authorization)
     }
 }
 
@@ -87,6 +87,11 @@ enum SystemSOCKS {
 
     static var hasBackup: Bool { defaults.dictionary(forKey: backupKey) != nil }
 
+    static func clearUserBackupRecord() {
+        UserDefaults.standard.removeObject(forKey: backupKey)
+        UserDefaults.standard.synchronize()
+    }
+
     static var backupStatus: BackupStatus {
         guard let backup = defaults.dictionary(forKey: backupKey) else { return .none }
         guard let service = backup["service"] as? String, !service.isEmpty,
@@ -108,18 +113,48 @@ enum SystemSOCKS {
             && settings[portKey] as? Int == port
     }
 
+    static func isConfiguredInPreferences(port: Int) -> Bool {
+        guard let prefs = SCPreferencesCreate(nil, "Kontur" as CFString, nil) else { return false }
+        SCPreferencesSynchronize(prefs)
+        var serviceIDs = primaryNetworkServiceIDs()
+        if serviceIDs.isEmpty, case .valid(let savedService, _) = backupStatus {
+            serviceIDs = [savedService]
+        }
+        for serviceID in serviceIDs {
+            guard let service = SCNetworkServiceCopy(prefs, serviceID as CFString),
+                  let proxies = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeProxies),
+                  let settings = SCNetworkProtocolGetConfiguration(proxies) as? [String: Any] else { continue }
+            if (settings[enabled] as? NSNumber)?.boolValue == true
+                && settings[host] as? String == "127.0.0.1"
+                && settings[portKey] as? Int == port {
+                return true
+            }
+        }
+        return false
+    }
+
     static func enable(port: Int, allowInteraction: Bool = false) throws {
         guard !hasBackup else { throw Failure("Previous network settings have not been restored", "Прежние настройки сети ещё не восстановлены") }
         let services = primaryServices()
         guard let service = services.first else { throw Failure("No active macOS network service", "Нет активной сетевой службы macOS") }
         do {
             try update(service, allowInteraction: allowInteraction) { settings in
-                let conflicting = [enabled, "HTTPEnable", "HTTPSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
-                guard !conflicting.contains(where: { (settings[$0] as? NSNumber)?.boolValue == true }) else {
+                let otherConflicting = ["HTTPEnable", "HTTPSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
+                let hasOtherProxy = otherConflicting.contains(where: { (settings[$0] as? NSNumber)?.boolValue == true })
+                let socksOn = (settings[enabled] as? NSNumber)?.boolValue == true
+                let isOwnLoopback = socksOn
+                    && settings[host] as? String == "127.0.0.1"
+                    && settings[portKey] as? Int == port
+                guard !hasOtherProxy && (!socksOn || isOwnLoopback) else {
                     throw Failure("The active network already has a system proxy", "В активной сети уже настроен системный прокси")
                 }
                 var previous: [String: Any] = [:]
-                for key in keys { previous[key] = settings[key] }
+                if isOwnLoopback {
+                    // Adopt a leftover Kontur loopback SOCKS5 entry so restoring cleanly disables it.
+                    previous[enabled] = 0
+                } else {
+                    for key in keys { previous[key] = settings[key] }
+                }
                 defaults.set(["service": service, "port": port, "previous": previous], forKey: backupKey)
                 guard defaults.synchronize() else {
                     defaults.removeObject(forKey: backupKey)
@@ -368,66 +403,92 @@ enum SystemSOCKS {
                                change: (inout [String: Any]) throws -> Bool) throws {
         var forceRefresh = false
         for attempt in 0..<2 {
-            let preferences: SCPreferences?
+            let needsRetry: Bool
             if geteuid() == 0 {
-                preferences = SCPreferencesCreate(nil, "Kontur" as CFString, nil)
+                needsRetry = try applyPreferencesUpdate(
+                    SCPreferencesCreate(nil, "Kontur" as CFString, nil),
+                    serviceID: serviceID,
+                    allowRemovedService: allowRemovedService,
+                    attempt: attempt,
+                    retryApply: retryApply,
+                    change: change
+                )
             } else {
-                let auth = try authState.acquire(allowInteraction: allowInteraction && attempt == 0,
-                                                 forceRefresh: forceRefresh)
-                preferences = SCPreferencesCreateWithAuthorization(nil, "Kontur" as CFString, nil, auth)
-            }
-            guard let prefs = preferences else {
-                throw Failure("Could not open macOS network settings", "Не удалось открыть настройки сети macOS")
-            }
-            guard SCPreferencesLock(prefs, true) else {
-                if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
-                    forceRefresh = true
-                    continue
+                needsRetry = try authState.withAuthorization(allowInteraction: allowInteraction && attempt == 0,
+                                                             forceRefresh: forceRefresh) { auth in
+                    try applyPreferencesUpdate(
+                        SCPreferencesCreateWithAuthorization(nil, "Kontur" as CFString, nil, auth),
+                        serviceID: serviceID,
+                        allowRemovedService: allowRemovedService,
+                        attempt: attempt,
+                        retryApply: retryApply,
+                        change: change
+                    )
                 }
-                throw Failure("Could not open macOS network settings", "Не удалось открыть настройки сети macOS")
             }
-            defer { SCPreferencesUnlock(prefs) }
-            SCPreferencesSynchronize(prefs)
-            guard let service = SCNetworkServiceCopy(prefs, serviceID as CFString) else {
-                if allowRemovedService, let services = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService],
-                   !services.contains(where: { SCNetworkServiceGetServiceID($0) as String? == serviceID }) {
-                    return
-                }
-                throw Failure("Could not find proxy settings for the selected network", "Не найдены настройки прокси выбранной сети")
-            }
-            guard let proxies = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeProxies) else {
-                throw Failure("Could not find proxy settings for the selected network", "Не найдены настройки прокси выбранной сети")
-            }
-            var settings = SCNetworkProtocolGetConfiguration(proxies) as? [String: Any] ?? [:]
-            guard try change(&settings) else {
-                if retryApply() && !SCPreferencesApplyChanges(prefs) {
-                    if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
-                        forceRefresh = true
-                        continue
-                    }
-                    throw Failure("Could not apply the network settings", "Не удалось применить настройки сети")
-                }
-                return
-            }
-            guard SCNetworkProtocolSetConfiguration(proxies, settings as CFDictionary) else {
-                throw Failure("macOS did not apply the proxy settings", "macOS не применила настройки прокси")
-            }
-            guard SCPreferencesCommitChanges(prefs) else {
-                if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
-                    forceRefresh = true
-                    continue
-                }
-                throw Failure("macOS did not apply the proxy settings", "macOS не применила настройки прокси")
-            }
-            guard SCPreferencesApplyChanges(prefs) else {
-                if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
-                    forceRefresh = true
-                    continue
-                }
-                throw Failure("macOS did not apply the proxy settings", "macOS не применила настройки прокси")
+            if needsRetry {
+                forceRefresh = true
+                continue
             }
             return
         }
+    }
+
+    private static func applyPreferencesUpdate(
+        _ preferences: SCPreferences?,
+        serviceID: String,
+        allowRemovedService: Bool,
+        attempt: Int,
+        retryApply: () -> Bool,
+        change: (inout [String: Any]) throws -> Bool
+    ) throws -> Bool {
+        guard let prefs = preferences else {
+            throw Failure("Could not open macOS network settings", "Не удалось открыть настройки сети macOS")
+        }
+        guard SCPreferencesLock(prefs, true) else {
+            if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
+                return true
+            }
+            throw Failure("Could not open macOS network settings", "Не удалось открыть настройки сети macOS")
+        }
+        defer { SCPreferencesUnlock(prefs) }
+        SCPreferencesSynchronize(prefs)
+        guard let service = SCNetworkServiceCopy(prefs, serviceID as CFString) else {
+            if allowRemovedService, let services = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService],
+               !services.contains(where: { SCNetworkServiceGetServiceID($0) as String? == serviceID }) {
+                return false
+            }
+            throw Failure("Could not find proxy settings for the selected network", "Не найдены настройки прокси выбранной сети")
+        }
+        guard let proxies = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeProxies) else {
+            throw Failure("Could not find proxy settings for the selected network", "Не найдены настройки прокси выбранной сети")
+        }
+        var settings = SCNetworkProtocolGetConfiguration(proxies) as? [String: Any] ?? [:]
+        guard try change(&settings) else {
+            if retryApply() && !SCPreferencesApplyChanges(prefs) {
+                if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
+                    return true
+                }
+                throw Failure("Could not apply the network settings", "Не удалось применить настройки сети")
+            }
+            return false
+        }
+        guard SCNetworkProtocolSetConfiguration(proxies, settings as CFDictionary) else {
+            throw Failure("macOS did not apply the proxy settings", "macOS не применила настройки прокси")
+        }
+        guard SCPreferencesCommitChanges(prefs) else {
+            if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
+                return true
+            }
+            throw Failure("macOS did not apply the proxy settings", "macOS не применила настройки прокси")
+        }
+        guard SCPreferencesApplyChanges(prefs) else {
+            if geteuid() != 0 && attempt == 0 && SCError() == kSCStatusAccessError {
+                return true
+            }
+            throw Failure("macOS did not apply the proxy settings", "macOS не применила настройки прокси")
+        }
+        return false
     }
 
     struct Failure: LocalizedError {

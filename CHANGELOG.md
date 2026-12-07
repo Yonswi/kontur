@@ -4,6 +4,12 @@
 
 ## English
 
+### 0.6.13
+
+- Added a one-time Touch ID network service setup (`local.kontur.network` LaunchDaemon pinned to Kontur's exact client CDHash): confirm once after installation and Kontur never asks for Touch ID again, automatically restoring macOS SOCKS5 even on crash, quit, or reboot.
+- Fixed internet loss after Mac sleep/wake and restart: Kontur waits for Wi-Fi reconnection on wake, keeps the local Zapret listener alive whenever macOS SOCKS5 is still configured, and reuses the existing route on the same port.
+- Live VPN status detection: shows a clear notice while VPN is active (without falsely flagging a broken system) and automatically clears it back to inactive as soon as VPN is turned off.
+
 ### 0.6.12
 
 - Updated the bundled OpenSSL versions used by Python and cryptography, and removed/blocked unused XML/Expat and SQLite modules in the Telegram proxy runtime.
@@ -80,6 +86,12 @@
 ---
 
 ## Русский
+
+### 0.6.13
+
+- Добавлена разовая настройка сетевой службы через Touch ID: подтверди разрешение один раз после установки, и Kontur больше никогда не будет спрашивать Touch ID, а также автоматически восстановит настройки сети при выходе, сбое или перезагрузке Mac.
+- Исправлено пропадание интернета после сна/пробуждения и перезагрузки Mac: Kontur ждёт восстановления Wi-Fi после пробуждения и никогда не оставляет системный SOCKS5 на мёртвом порту.
+- Автоматическое отслеживание VPN: при включённом VPN показывает спокойное уведомление, что Zapret не может запуститься, а сразу после отключения VPN автоматически убирает предупреждение и возвращает Zapret в неактивное состояние.
 
 ### 0.6.12
 

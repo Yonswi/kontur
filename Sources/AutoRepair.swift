@@ -368,7 +368,7 @@ enum RepairAnalyzer {
                 status: zapretWantsStartOrFailed ? .error : .warning,
                 detail: L10n.text("Active VPN tunnel (\(vpnLabel) · \(vpnIface))", "Активен VPN-туннель (\(vpnLabel) · \(vpnIface))")
             ))
-            if zapretWantsStartOrFailed || snapshot.vpnAppName != nil || snapshot.nativeVPNService != nil {
+            if zapretWantsStartOrFailed {
                 var actions: [RepairActionKind]
                 let proposed: String
                 if let nativeService = snapshot.nativeVPNService {
@@ -382,13 +382,11 @@ enum RepairAnalyzer {
                         proposed = L10n.text("Open VPN settings, wait for tunnel disconnect, then start Zapret", "Открыть настройки VPN, дождаться отключения и запустить Zapret")
                     }
                 }
-                if zapretWantsStartOrFailed {
-                    actions.append(.restartEngine(engine: .zapret))
-                }
+                actions.append(.restartEngine(engine: .zapret))
                 issues.append(RepairIssue(
                     id: "active-vpn",
                     target: .zapret,
-                    severity: zapretWantsStartOrFailed ? .error : .warning,
+                    severity: .error,
                     title: L10n.text("VPN blocks Zapret", "Активный VPN мешает работе Zapret"),
                     detail: L10n.text("Tunnel \(vpnIface) overrides the primary route; DPI bypass cannot run over VPN.", "Туннель \(vpnIface) перехватывает весь трафик — Zapret не работает поверх VPN."),
                     proposedFix: proposed,
@@ -1125,6 +1123,8 @@ final class RepairCoordinator: ObservableObject {
     private var repairTask: Task<Void, Never>?
     private var dismissedSignature: String?
     private var lastEvaluatedSignature: String?
+    private var activeScanCount = 0
+    private var scanToken: UInt64 = 0
 
 #if AUTO_REPAIR_TEST
     var inspectForTest: (() -> RepairReport)?
@@ -1186,8 +1186,14 @@ final class RepairCoordinator: ObservableObject {
 #if AUTO_REPAIR_TEST
         if let inspectForTest { return inspectForTest() }
 #endif
+        activeScanCount += 1
+        scanToken &+= 1
+        let myToken = scanToken
         scanning = true
-        defer { scanning = false }
+        defer {
+            activeScanCount = max(0, activeScanCount - 1)
+            scanning = activeScanCount > 0
+        }
 
         let zapret = engines.first { $0.kind == .zapret } ?? Engine(.zapret, resources: Bundle.main.resourceURL!, launcher: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/EngineRunner"))
         let telegram = engines.first { $0.kind == .telegram } ?? Engine(.telegram, resources: Bundle.main.resourceURL!, launcher: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/EngineRunner"))
@@ -1215,8 +1221,8 @@ final class RepairCoordinator: ObservableObject {
         do { _ = try TelegramSecret.existing() }
         catch { telegramKeyError = error.localizedDescription }
 
-        let daemonStatusBlocked = NetworkAccess.daemonBrokenForBuild || NetworkAccess.service.status != .enabled
-        let usingDirectMode = NetworkAccess.usingDirectMode
+        let daemonStatusBlocked = NetworkAccess.hasPackagedService && (NetworkAccess.daemonBrokenForBuild || !NetworkAccess.isHelperInstalledForCurrentBuild)
+        let usingDirectMode = NetworkAccess.prefersDirectMode
 
         async let nativeVPNTask: String? = RepairSystemInspector.detectNativeVPNService(serviceID: vpnRoute?.serviceID)
         async let internetTask: Bool? = includeInternetCheck && !primaryIDs.isEmpty
@@ -1236,7 +1242,7 @@ final class RepairCoordinator: ObservableObject {
             let available = await Task.detached(priority: .utility) { Engine.isPortAvailable(portNum) }.value
             if !available {
                 let holder = await RepairSystemInspector.inspectPortHolder(portNum)
-                if holder?.pid != snap.runningPID {
+                if !engine.busy && holder?.pid != engine.runningPID {
                     let kind = engine.kind
                     let blockedSnapshot = blocked
                     let suggested = await Task.detached(priority: .utility) {
@@ -1281,7 +1287,7 @@ final class RepairCoordinator: ObservableObject {
         )
 
         let analyzed = RepairAnalyzer.analyze(snapshot)
-        if !Task.isCancelled {
+        if !Task.isCancelled && myToken == scanToken {
             report = analyzed
             hasActiveProblem = !analyzed.isHealthy
         }
@@ -1794,6 +1800,11 @@ final class RepairCoordinator: ObservableObject {
             }
             if case .failed(let message) = engine.state {
                 return .failed(message)
+            }
+            if engine.state == .off && !engine.busy {
+                return .failed(engine.vpnActive
+                    ? L10n.text("VPN is active — Zapret cannot start", "Активен VPN — Zapret не может запуститься")
+                    : L10n.text("Stopped before verification finished", "Остановлено до завершения проверки"))
             }
             if engine.kind == .zapret {
                 if engine.state == .running && engine.systemRouteReady && !engine.selecting,

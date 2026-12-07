@@ -7,8 +7,7 @@ import ServiceManagement
     @MainActor static func main() async throws {
         precondition(!SystemSOCKS.authorizationFlags(allowInteraction: false).contains(.interactionAllowed))
         precondition(SystemSOCKS.authorizationFlags(allowInteraction: true).contains(.interactionAllowed))
-        try verifyHelperResponse()
-        try await verifyNonblockingTransport()
+        verifyHelperErrorLocalization()
         try await verifyDaemonFallbackToDirect()
         await verifyRouteReconciliation()
         precondition(NetworkAccess.isCanonical(bundle: URL(fileURLWithPath: "/Applications/Kontur.app")))
@@ -19,7 +18,11 @@ import ServiceManagement
             control.show(position, failed: false)
             precondition(control.layer?.sublayers?.last?.position.x == expected)
         }
-        print("Only /Applications/Kontur.app can register; switch positions 11 / 20 / 29 verified.")
+        control.isEnabled = false
+        precondition((control.layer?.opacity ?? 1.0) < 0.5)
+        control.isEnabled = true
+        precondition((control.layer?.opacity ?? 0.0) > 0.99)
+        print("Only /Applications/Kontur.app can register; switch positions 11 / 20 / 29 and disabled opacity verified.")
         var state = SMAppService.Status.notRegistered
         var registrations = 0
         var opened = 0
@@ -81,79 +84,13 @@ import ServiceManagement
         print("Network approval: first setup, resume, already enabled, cancellation and failure verified")
     }
 
-    @MainActor private static func verifyHelperResponse() throws {
-        let channel = Pipe()
-        let clock = ContinuousClock()
-        try channel.fileHandleForWriting.write(contentsOf: Data("READY\n".utf8))
-        let started = clock.now
-        try NetworkAccess.expect("READY", from: channel.fileHandleForReading, timeout: .milliseconds(200))
-        precondition(started.duration(to: clock.now) < .milliseconds(200))
-        try channel.fileHandleForWriting.write(contentsOf: Data("RESTORED\n".utf8))
-        try NetworkAccess.expect("RESTORED", from: channel.fileHandleForReading, timeout: .milliseconds(200))
-
-        do {
-            try NetworkAccess.expect("READY", from: channel.fileHandleForReading, timeout: .milliseconds(75))
-            preconditionFailure("Accepted missing helper response")
-        } catch let error as NetworkAccess.Failure {
-            precondition(error.localizedDescription == L10n.text("The Kontur network service did not respond", "Сетевая служба Kontur не ответила"))
-        }
-
-        try channel.fileHandleForWriting.write(contentsOf: Data("READY".utf8))
-        do {
-            try NetworkAccess.expect("READY", from: channel.fileHandleForReading, timeout: .milliseconds(75))
-            preconditionFailure("Accepted incomplete helper response")
-        } catch is NetworkAccess.Failure {}
-        print("Network helper protocol: READY/RESTORED with open stdout, silence and partial response")
-    }
-
-    @MainActor private static func verifyNonblockingTransport() async throws {
-        let files = FileManager.default
-        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try files.createDirectory(at: folder, withIntermediateDirectories: false)
-        defer { try? files.removeItem(at: folder) }
-        let helper = folder.appendingPathComponent("mock-helper")
-        try """
-        #!/bin/sh
-        printf 'READY\n'
-        if [ "$1" = 10810 ]; then exit 17; fi
-        IFS= read -r _
-        /bin/sleep 1
-        if [ "$1" = 10809 ]; then
-            printf 'FAILED\n'
-        else
-            printf 'RESTORED\n'
-        fi
-        """.write(to: helper, atomically: true, encoding: .utf8)
-        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
-
-        let transport = NetworkLeaseTransport()
-        try await transport.enable(port: 10808, executable: helper)
-        var restored = false
-        let restoring = Task {
-            try await transport.restore()
-            restored = true
-        }
-        try await Task.sleep(for: .milliseconds(100))
-        precondition(!restored, "The helper wait blocked the main actor")
-        try await restoring.value
-
-        try await transport.enable(port: 10809, executable: helper)
-        do {
-            try await transport.restore()
-            preconditionFailure("Accepted failed restore")
-        } catch is NetworkAccess.Failure {}
-        try await transport.enable(port: 10808, executable: helper)
-        try await transport.restore()
-        let (exits, emitter) = AsyncStream<Void>.makeStream()
-        try await transport.enable(port: 10810, executable: helper) {
-            emitter.yield(())
-            emitter.finish()
-        }
-        var exit = exits.makeAsyncIterator()
-        _ = await exit.next()
-        try await transport.enable(port: 10808, executable: helper)
-        try await transport.restore()
-        print("Network transport: UI stays responsive; failed replies and dead clients are recoverable")
+    @MainActor private static func verifyHelperErrorLocalization() {
+        let translated = NetworkAccess.localizedHelperError("Сетевая служба недоступна")
+        precondition(translated == L10n.text("The network service is unavailable", "Сетевая служба недоступна"))
+        precondition(NetworkAccess.isDaemonInfrastructureFailure(NetworkAccess.Failure(translated)))
+        let unknown = NetworkAccess.localizedHelperError("unexpected")
+        precondition(NetworkAccess.isDaemonInfrastructureFailure(NetworkAccess.Failure(unknown)))
+        print("Network helper error localization and infrastructure classification verified")
     }
 
     @MainActor private static func verifyRouteReconciliation() async {

@@ -1,320 +1,3 @@
---- a/proxy/raw_websocket.py
-+++ b/proxy/raw_websocket.py
-@@ -1,6 +1,8 @@
- import os
- import logging
- import base64
-+import hashlib
-+import hmac
- import struct
- import asyncio
- import socket as _socket
-@@ -25,7 +27,6 @@
- _XOR_TABLES = tuple(bytes(value ^ key for value in range(256)) for key in range(256))
- 
- _ssl_ctx = create_ssl_context()
--_ssl_ctx_fronting = create_ssl_context(check_hostname=False)
- 
- class WsHandshakeError(Exception):
-     def __init__(self, status_code: int, status_line: str,
-@@ -111,13 +112,11 @@
-     async def connect(host: str, domain: str, timeout: float = 10.0,
-                       path: str = '/apiws', *,
-                       sni: Optional[str] = None, secure = True) -> 'RawWebSocket':
--        ssl_context = _ssl_ctx_fronting if sni else _ssl_ctx
--
-         if sni is None:
-             sni = domain
- 
-         port = 443 if secure else 80
--        tls_options = {'ssl': ssl_context, 'server_hostname': sni} if secure else {}
-+        tls_options = {'ssl': _ssl_ctx, 'server_hostname': sni} if secure else {}
-         loop = asyncio.get_running_loop()
-         deadline = loop.time() + timeout
-         writer = None
-@@ -144,11 +143,21 @@
-             writer.write(req.encode())
--            await asyncio.wait_for(writer.drain(), deadline - loop.time())
-+            remaining = deadline - loop.time()
-+            if remaining <= 0:
-+                raise asyncio.TimeoutError
-+            await asyncio.wait_for(writer.drain(), remaining)
- 
-             response_lines: list[str] = []
-+            header_bytes = 0
-             while True:
--                line = await asyncio.wait_for(reader.readline(), deadline - loop.time())
-+                remaining = deadline - loop.time()
-+                if remaining <= 0:
-+                    raise asyncio.TimeoutError
-+                line = await asyncio.wait_for(reader.readline(), remaining)
-                 if line in (b'\r\n', b'\n', b''):
-                     break
-+                header_bytes += len(line)
-+                if len(response_lines) >= 64 or header_bytes > 16384:
-+                    raise WsHandshakeError(0, "WebSocket handshake headers too large")
-                 response_lines.append(
-                     line.decode('utf-8', errors='replace').strip())
- 
-@@ -162,14 +171,19 @@
-             except ValueError:
-                 status_code = 0
- 
--            if status_code == 101:
--                return RawWebSocket(reader, writer)
--
-             headers: dict[str, str] = {}
-             for hl in response_lines[1:]:
-                 if ':' in hl:
-                     k, v = hl.split(':', 1)
-                     headers[k.strip().lower()] = v.strip()
-+
-+            if status_code == 101:
-+                nonce = ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-+                expected = base64.b64encode(hashlib.sha1(nonce.encode("ascii")).digest()).decode("ascii")
-+                received = headers.get("sec-websocket-accept", "")
-+                if not received.isascii() or not hmac.compare_digest(received, expected):
-+                    raise WsHandshakeError(0, "Invalid WebSocket accept header")
-+                return RawWebSocket(reader, writer)
- 
-             raise WsHandshakeError(status_code, first_line, headers,
-                                     location=headers.get('location'))
---- a/proxy/cf_websocket.py
-+++ b/proxy/cf_websocket.py
-@@ -40,20 +40,9 @@
- async def connect_cf_domains(candidates: Iterable[Tuple[str, str]], *, label: str,
-                              secure: bool, path: str = '/apiws', timeout: float = 10.0
-                              ) -> Optional[Tuple[RawWebSocket, str]]:
--    domains = list(candidates)
--    retry_single_domain = secure and len(domains) == 1
--    if retry_single_domain:
--        domains.append(domains[0])
--
-     timeouts = 0
--    tls_first = cf_prefers_tls()
--
--    for index, (name, host) in enumerate(domains):
--        use_tls = secure and (tls_first != bool(timeouts % 2))
--        if retry_single_domain and index == 1 and timeouts == 0:
--            # The first try was skipped because of _cf_timeout_until.
--            use_tls = not tls_first
--
-+    for name, host in candidates:
-+        use_tls = secure
-         key = (name, use_tls)
-         retry_at = _cf_timeout_until.get(key)
-         if retry_at is not None:
-@@ -97,7 +86,4 @@
-                 _cf_connection_stats.no_tls += 1
-             return ws, name
- 
--        if retry_single_domain:
--            break
--
-     return None
---- a/proxy/tg_ws_proxy.py
-+++ b/proxy/tg_ws_proxy.py
-@@ -445,22 +445,10 @@
-         except (OSError, AttributeError):
-             pass
- 
--    link_host = get_link_host(proxy_config.host)
-     ftls = proxy_config.fake_tls_domain
--    dd_link = (f"tg://proxy?server={link_host}"
--               f"&port={proxy_config.port}"
--               f"&secret=dd{proxy_config.secret}")
--    ee_link = ""
--    if ftls:
--        domain_hex = ftls.encode('ascii').hex()
--        ee_link = (f"tg://proxy?server={link_host}"
--                   f"&port={proxy_config.port}"
--                   f"&secret=ee{proxy_config.secret}{domain_hex}")
--
-     log.info("=" * 60)
-     log.info("  Telegram MTProto WS Bridge Proxy")
-     log.info("  Listening on   %s:%d", proxy_config.host, proxy_config.port)
--    log.info("  Secret:        %s", proxy_config.secret)
-     if ftls:
-         log.info("  Fake TLS:      %s", ftls)
-     log.info("  Target DC IPs:")
-@@ -478,13 +466,6 @@
-     if proxy_config.disable_secure:
-         log.info("  No secure:     enabled (port 80 for CF proxy/worker)")
-     log.info("=" * 60)
--    log.info("  Connect:")
--    if ftls:
--        log.info("    %s", ee_link)
--    else:
--        log.info("    %s", dd_link)
--    log.info("=" * 60)
--
-     async def log_stats():
-         next_stats = time.monotonic() + 60
-         next_tick = time.monotonic() + 5
-@@ -695,7 +676,6 @@
-             sys.exit(1)
-     else:
-         secret_hex = os.urandom(16).hex()
--        log.info("Generated secret: %s", secret_hex)
- 
-     proxy_config.port = args.port
-     proxy_config.host = args.host
---- a/proxy/config.py
-+++ b/proxy/config.py
-@@ -114,7 +114,10 @@
-         req = Request(CFPROXY_DOMAINS_URL + "?" + "".join(random.choices(string.ascii_letters, k=7)),
-                        headers={'User-Agent': 'tg-ws-proxy'})
-         with build_github_opener().open(req, timeout=10) as resp:
--            text = resp.read().decode('utf-8', errors='replace')
-+            payload = resp.read(64 * 1024 + 1)
-+        if len(payload) > 64 * 1024:
-+            raise ValueError("CF proxy domain list exceeds 64 KiB")
-+        text = payload.decode('utf-8', errors='replace')
-         encoded = [
-             line.strip() for line in text.splitlines()
-             if line.strip() and not line.startswith('#')
---- a/proxy/utils.py
-+++ b/proxy/utils.py
-@@ -166,6 +166,13 @@
-     return context
- 
- 
-+class _NoRedirect(urllib.request.HTTPRedirectHandler):
-+    def redirect_request(self, req, fp, code, msg, headers, newurl):
-+        return None
-+
-+
- def build_github_opener() -> urllib.request.OpenerDirector:
-     return urllib.request.build_opener(
--        _PinnedHTTPSHandler(context=create_ssl_context()))
-+        urllib.request.ProxyHandler({}),
-+        _PinnedHTTPSHandler(context=create_ssl_context()),
-+        _NoRedirect())
---- a/proxy/pool.py
-+++ b/proxy/pool.py
-@@ -172,23 +172,18 @@
- 
-     async def _connect_one(self, target_ip, domains, path=WS_PATH) -> Optional[RawWebSocket]:
-         for domain in domains:
--            modes = (True, False) if self.try_fronting_first else (False, True)
--            for fronted in modes:
--                try:
--                    ws = await RawWebSocket.connect(
--                        target_ip, domain, timeout=7 if fronted else 8, path=path,
--                        sni="sprinthost.ru" if fronted else None)
--                except Exception as exc:
--                    stats.ws_errors += 1
--                    log.debug("WS pool connect %s%s via %s (fronting=%s): %r",
--                              domain, path, target_ip, fronted, exc)
--                    continue
--                self.try_fronting_first = fronted
--                if fronted:
--                    stats.connections_fronting += 1
--                log.debug("WS pool connected %s%s via %s (fronting=%s)",
--                          domain, path, target_ip, fronted)
--                return ws
-+            try:
-+                ws = await RawWebSocket.connect(
-+                    target_ip, domain, timeout=8, path=path, sni=None)
-+            except Exception as exc:
-+                stats.ws_errors += 1
-+                log.debug("WS pool connect %s%s via %s: %r",
-+                          domain, path, target_ip, exc)
-+                continue
-+            self.try_fronting_first = False
-+            log.debug("WS pool connected %s%s via %s",
-+                      domain, path, target_ip)
-+            return ws
-         return None
- 
-     async def _quiet_close(self, ws):
-@@ -392,21 +388,18 @@
-             'dc': str(dc),
-         })
-         path = f'/apiws?{query}'
--        modes = (False,) if proxy_config.disable_secure else (self.try_secure_first, not self.try_secure_first)
-+        secure = not proxy_config.disable_secure
-         for worker_domain in self.available_domains(worker_domains):
--            for attempt, secure in enumerate(modes, 1):
--                try:
--                    ws = await RawWebSocket.connect(
--                        worker_domain, worker_domain, timeout=timeout, path=path, secure=secure)
--                except Exception as exc:
--                    log.debug("CF worker connect DC%d via %s for %s failed (tls=%s): %r",
--                              dc, worker_domain, fallback_dst, secure, exc)
--                    if attempt < len(modes) and isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
--                        continue
--                    self.report_failure(worker_domain, exc)
--                    break
--                self.try_secure_first = secure
--                return ws, worker_domain
-+            try:
-+                ws = await RawWebSocket.connect(
-+                    worker_domain, worker_domain, timeout=timeout, path=path, secure=secure)
-+            except Exception as exc:
-+                log.debug("CF worker connect DC%d via %s for %s failed (tls=%s): %r",
-+                          dc, worker_domain, fallback_dst, secure, exc)
-+                self.report_failure(worker_domain, exc)
-+                continue
-+            self.try_secure_first = secure
-+            return ws, worker_domain
-         return None
- 
-     def available_domains(self, worker_domains: List[str]) -> List[str]:
---- a/proxy/bridge.py
-+++ b/proxy/bridge.py
-@@ -56,6 +56,8 @@
-         self._plain_buf = bytearray()
-         self._disabled = False
- 
-+    MAX_BUFFER = 4 * 1024 * 1024
-+
-     def split(self, chunk: bytes, plain: bytes) -> List[bytes]:
-         if not chunk:
-             return []
-@@ -64,6 +66,12 @@
- 
-         self._cipher_buf.extend(chunk)
-         self._plain_buf.extend(plain)
-+        if len(self._cipher_buf) > self.MAX_BUFFER:
-+            self._disabled = True
-+            tail = bytes(self._cipher_buf)
-+            self._cipher_buf.clear()
-+            self._plain_buf.clear()
-+            return [tail]
- 
-         parts = []
-         offset = 0
-@@ -120,7 +127,9 @@
-         if payload_len <= 0:
-             return 0
-         packet_len = header_len + payload_len
--        if avail < packet_len:
-+        if packet_len > self.MAX_BUFFER:
-+            return 0
-+        if avail < packet_len:
-             return None
-         return packet_len
- 
-@@ -131,6 +138,8 @@
-         if payload_len <= 0:
-             return 0
-         packet_len = 4 + payload_len
-+        if packet_len > self.MAX_BUFFER:
-+            return 0
-         if avail < packet_len:
-             return None
-         return packet_len
-@@ -220,7 +229,9 @@
- async def _cfproxy_fallback(reader, writer, relay_init, label,
-                             ctx: CryptoCtx,
-                             dc: int, is_media: bool,
-                             splitter=None):
-+    if dc not in DC_DEFAULT_IPS:
-+        return False
-     media_tag = ' media' if is_media else ''
- 
-     log.info("[%s] DC%d%s -> trying CF proxy",
 --- a/proxy/balancer.py
 +++ b/proxy/balancer.py
 @@ -1,4 +1,5 @@
@@ -376,3 +59,576 @@
          random.shuffle(shuffled_domains)
  
          for domain in shuffled_domains:
+--- a/proxy/bridge.py
++++ b/proxy/bridge.py
+@@ -56,6 +56,8 @@
+         self._plain_buf = bytearray()
+         self._disabled = False
+ 
++    MAX_BUFFER = 4 * 1024 * 1024
++
+     def split(self, chunk: bytes, plain: bytes) -> List[bytes]:
+         if not chunk:
+             return []
+@@ -64,6 +66,12 @@
+ 
+         self._cipher_buf.extend(chunk)
+         self._plain_buf.extend(plain)
++        if len(self._cipher_buf) > self.MAX_BUFFER:
++            self._disabled = True
++            tail = bytes(self._cipher_buf)
++            self._cipher_buf.clear()
++            self._plain_buf.clear()
++            return [tail]
+ 
+         parts = []
+         offset = 0
+@@ -120,6 +128,8 @@
+         if payload_len <= 0:
+             return 0
+         packet_len = header_len + payload_len
++        if packet_len > self.MAX_BUFFER:
++            return 0
+         if avail < packet_len:
+             return None
+         return packet_len
+@@ -131,6 +141,8 @@
+         if payload_len <= 0:
+             return 0
+         packet_len = 4 + payload_len
++        if packet_len > self.MAX_BUFFER:
++            return 0
+         if avail < packet_len:
+             return None
+         return packet_len
+@@ -221,6 +233,8 @@
+                             ctx: CryptoCtx,
+                             dc: int, is_media: bool,
+                             splitter=None):
++    if dc not in DC_DEFAULT_IPS:
++        return False
+     media_tag = ' media' if is_media else ''
+ 
+     log.info("[%s] DC%d%s -> trying CF proxy",
+--- a/proxy/cf_h2.py
++++ b/proxy/cf_h2.py
+@@ -606,6 +606,7 @@
+             self.request_traces.clear()
+             self.recent_traces.clear()
+             self.lane.channels.discard(self)
++            self.lane.last_used = time.monotonic()
+             self.close_done = True
+             log.debug('[%s] H2 channel=%d closed lane=%d requests=%d replays=%d rotations=%d capacity_rotations=%d up=%d down=%d '
+                      'quickack=%d duration=%.1fs remaining_channels=%d; %s',
+@@ -618,6 +619,7 @@
+         self.host, self.lane_id = host, lane_id
+         self.channels: Set[_HttpChannel] = set()
+         self.failed_until = 0.0
++        self.last_used = time.monotonic()
+         self.closed = False
+         self.tcp_connections = self.requests = self.responses = self.errors = 0
+         self.slow_headers = self.slow_bodies = self.replays = 0
+@@ -864,6 +866,7 @@
+         self.locks: Dict[str, asyncio.Lock] = {}
+         self.failed_until: Dict[str, float] = {}
+         self.setup_retry_after: Dict[int, float] = {}
++        self._closing: Set[asyncio.Task] = set()
+         self.next_lane = self.next_channel = 0
+         self.closed = False
+ 
+@@ -917,6 +920,7 @@
+                         await lane.close()
+                         raise ConnectionError('H2 pool closed during preflight')
+                     self.lanes[host] = lane
++                lane.last_used = time.monotonic()
+                 self.next_channel += 1
+                 channel = _HttpChannel(lane, self.next_channel, label)
+                 balancer.update_domain_for_dc(dc, base_domain)
+@@ -927,7 +931,37 @@
+         log.debug('[%s] H2 DC%d unavailable; using WS', label, dc)
+         return None
+ 
++    def _reap_idle_lanes(self, now: float) -> None:
++        if self.closed:
++            return
++        active_domains = set(balancer.domains)
++        stale_hosts = []
++        for host, lane in list(self.lanes.items()):
++            if lane.channels:
++                continue
++            lock = self.locks.get(host)
++            if lock is not None and lock.locked():
++                continue
++            base_domain = host.split('.', 1)[1] if '.' in host else ''
++            domain_removed = bool(active_domains) and base_domain not in active_domains
++            idle_too_long = (now - lane.last_used) >= 180.0
++            if lane.failed_until > now or domain_removed or idle_too_long:
++                stale_hosts.append(host)
++        for host in stale_hosts:
++            lane = self.lanes.pop(host, None)
++            lock = self.locks.get(host)
++            if lock is not None and not lock.locked():
++                self.locks.pop(host, None)
++            if lane is not None:
++                task = asyncio.create_task(lane.close())
++                self._closing.add(task)
++                task.add_done_callback(self._closing.discard)
++        for host, until in list(self.failed_until.items()):
++            if until <= now and host not in self.lanes:
++                self.failed_until.pop(host, None)
++
+     def log_stats(self) -> None:
++        self._reap_idle_lanes(time.monotonic())
+         for lane in self.lanes.values():
+             if lane.channels:
+                 log.debug('H2 STATS %s', lane.summary())
+@@ -938,8 +972,12 @@
+ 
+     async def close(self) -> None:
+         self.closed = True
+-        await asyncio.gather(*(lane.close() for lane in self.lanes.values()))
++        lanes = list(self.lanes.values())
++        closing = list(self._closing)
+         self.lanes.clear()
++        self.locks.clear()
++        self.failed_until.clear()
++        await asyncio.gather(*(lane.close() for lane in lanes), *closing, return_exceptions=True)
+ 
+ 
+ async def bridge_h2(reader, writer, channel: _HttpChannel, ctx, tag: bytes) -> None:
+--- a/proxy/cf_websocket.py
++++ b/proxy/cf_websocket.py
+@@ -40,20 +40,9 @@
+ async def connect_cf_domains(candidates: Iterable[Tuple[str, str]], *, label: str,
+                              secure: bool, path: str = '/apiws', timeout: float = 10.0
+                              ) -> Optional[Tuple[RawWebSocket, str]]:
+-    domains = list(candidates)
+-    retry_single_domain = secure and len(domains) == 1
+-    if retry_single_domain:
+-        domains.append(domains[0])
+-
+     timeouts = 0
+-    tls_first = cf_prefers_tls()
+-
+-    for index, (name, host) in enumerate(domains):
+-        use_tls = secure and (tls_first != bool(timeouts % 2))
+-        if retry_single_domain and index == 1 and timeouts == 0:
+-            # The first try was skipped because of _cf_timeout_until.
+-            use_tls = not tls_first
+-
++    for name, host in candidates:
++        use_tls = secure
+         key = (name, use_tls)
+         retry_at = _cf_timeout_until.get(key)
+         if retry_at is not None:
+@@ -96,8 +85,5 @@
+             else:
+                 _cf_connection_stats.no_tls += 1
+             return ws, name
+-
+-        if retry_single_domain:
+-            break
+ 
+     return None
+--- a/proxy/config.py
++++ b/proxy/config.py
+@@ -114,7 +114,10 @@
+         req = Request(CFPROXY_DOMAINS_URL + "?" + "".join(random.choices(string.ascii_letters, k=7)),
+                        headers={'User-Agent': 'tg-ws-proxy'})
+         with build_github_opener().open(req, timeout=10) as resp:
+-            text = resp.read().decode('utf-8', errors='replace')
++            payload = resp.read(64 * 1024 + 1)
++        if len(payload) > 64 * 1024:
++            raise ValueError("CF proxy domain list exceeds 64 KiB")
++        text = payload.decode('utf-8', errors='replace')
+         encoded = [
+             line.strip() for line in text.splitlines()
+             if line.strip() and not line.startswith('#')
+--- a/proxy/fake_tls.py
++++ b/proxy/fake_tls.py
+@@ -333,6 +333,7 @@
+         await asyncio.wait_for(writer.drain(), timeout=deadline - loop.time())
+ 
+         flight = bytearray()
++        max_flight = 256 * 1024
+         while True:
+             remaining = deadline - loop.time()
+             if remaining <= 0:
+@@ -341,8 +342,10 @@
+                 reader.read(16384), timeout=remaining)
+             if not chunk:
+                 return None
++            if len(flight) + len(chunk) > max_flight:
++                return None
+             flight.extend(chunk)
+-            length = first_appdata_record_len(bytes(flight))
++            length = first_appdata_record_len(flight)
+             if length is not None:
+                 return length or None
+     except Exception as exc:
+@@ -491,10 +494,15 @@
+                 except Exception:
+                     pass
+ 
+-        await asyncio.gather(
+-            _relay(reader, up_writer),
+-            _relay(up_reader, writer),
+-        )
++        t1 = asyncio.create_task(_relay(reader, up_writer))
++        t2 = asyncio.create_task(_relay(up_reader, writer))
++        try:
++            await asyncio.wait((t1, t2), return_when=asyncio.FIRST_COMPLETED)
++        finally:
++            for task in (t1, t2):
++                if not task.done():
++                    task.cancel()
++            await asyncio.gather(t1, t2, return_exceptions=True)
+     except Exception:
+         pass
+     finally:
+--- a/proxy/h2_transport.py
++++ b/proxy/h2_transport.py
+@@ -178,12 +178,11 @@
+                             stream.changed.set()
+                 if connection_credit:
+                     self.h2.increment_flow_control_window(connection_credit)
+-                if self.flush():
+-                    await self.drain()
++                self.flush()
+         except asyncio.CancelledError:
+             self.fail(httpx.ReadError('H2 reader stopped'))
+             raise
+-        except (OSError, H2Error, httpx.HTTPError) as exc:
++        except Exception as exc:
+             error = exc if isinstance(exc, httpx.HTTPError) else httpx.RemoteProtocolError(str(exc))
+             self.fail(error)
+ 
+@@ -329,7 +328,7 @@
+             if self.closed:
+                 raise httpx.ConnectError('H2 transport closed')
+             self.origin = origin
+-            if self.connection is None or self.connection.error is not None:
++            if self.connection is None or self.connection.error is not None or self.connection.reader_task.done():
+                 if self.connection is not None:
+                     await self.connection.aclose()
+                 timeouts = request.extensions.get('timeout', {})
+--- a/proxy/pool.py
++++ b/proxy/pool.py
+@@ -27,8 +27,14 @@
+         self._rotating: Dict[Tuple[int, bool, bool], asyncio.Task] = {}
+         self._refill_failures: Dict[Tuple[int, bool, bool], int] = {}
+         self._refill_after: Dict[Tuple[int, bool, bool], float] = {}
++        self._closing: set[asyncio.Task] = set()
+         self.try_fronting_first = False
+ 
++    def _spawn_close(self, ws):
++        task = asyncio.create_task(self._quiet_close(ws))
++        self._closing.add(task)
++        task.add_done_callback(self._closing.discard)
++
+     async def get(self, dc: int, is_media: bool, *, is_test_dc: bool = False
+                   ) -> Optional[RawWebSocket]:
+         target_ip = proxy_config.dc_redirects.get(dc)
+@@ -46,7 +52,7 @@
+             ws, created = bucket.popleft()
+             age = now - created
+             if self._is_stale(ws, created, now):
+-                asyncio.create_task(self._quiet_close(ws))
++                self._spawn_close(ws)
+                 continue
+             stats.pool_hits += 1
+             log.debug("WS pool hit DC%d%s%s (age=%.1fs, left=%d)",
+@@ -150,7 +156,7 @@
+ 
+                 if expired:
+                     for ws in expired:
+-                        asyncio.create_task(self._quiet_close(ws))
++                        self._spawn_close(ws)
+                     log.debug(
+                         "WS pool rotated DC%d%s%s: %d stale, %d ready",
+                         dc, 't' if is_test_dc else '', 'm' if is_media else '',
+@@ -172,23 +178,18 @@
+ 
+     async def _connect_one(self, target_ip, domains, path=WS_PATH) -> Optional[RawWebSocket]:
+         for domain in domains:
+-            modes = (True, False) if self.try_fronting_first else (False, True)
+-            for fronted in modes:
+-                try:
+-                    ws = await RawWebSocket.connect(
+-                        target_ip, domain, timeout=7 if fronted else 8, path=path,
+-                        sni="sprinthost.ru" if fronted else None)
+-                except Exception as exc:
+-                    stats.ws_errors += 1
+-                    log.debug("WS pool connect %s%s via %s (fronting=%s): %r",
+-                              domain, path, target_ip, fronted, exc)
+-                    continue
+-                self.try_fronting_first = fronted
+-                if fronted:
+-                    stats.connections_fronting += 1
+-                log.debug("WS pool connected %s%s via %s (fronting=%s)",
+-                          domain, path, target_ip, fronted)
+-                return ws
++            try:
++                ws = await RawWebSocket.connect(
++                    target_ip, domain, timeout=8, path=path, sni=None)
++            except Exception as exc:
++                stats.ws_errors += 1
++                log.debug("WS pool connect %s%s via %s: %r",
++                          domain, path, target_ip, exc)
++                continue
++            self.try_fronting_first = False
++            log.debug("WS pool connected %s%s via %s",
++                      domain, path, target_ip)
++            return ws
+         return None
+ 
+     async def _quiet_close(self, ws):
+@@ -209,7 +210,7 @@
+ 
+     def reset(self):
+         loop = asyncio.get_running_loop()
+-        for task in list(self._rotating.values()) + list(self._refilling.values()):
++        for task in list(self._rotating.values()) + list(self._refilling.values()) + list(self._closing):
+             if not task.done() and task.get_loop() is loop:
+                 task.cancel()
+         for bucket in self._idle.values():
+@@ -226,7 +227,7 @@
+         self.try_fronting_first = False
+ 
+     async def close(self):
+-        tasks = list(self._rotating.values()) + list(self._refilling.values())
++        tasks = list(self._rotating.values()) + list(self._refilling.values()) + list(self._closing)
+         self.reset()
+         await asyncio.gather(*tasks, return_exceptions=True)
+ 
+@@ -246,8 +247,14 @@
+         self._refill_failures: Dict[int, int] = {}
+         self._refill_after: Dict[int, float] = {}
+         self._exhausted_until: Dict[str, float] = {}
++        self._closing: set[asyncio.Task] = set()
+         self.try_secure_first = True
+ 
++    def _spawn_close(self, ws):
++        task = asyncio.create_task(self._quiet_close(ws))
++        self._closing.add(task)
++        task.add_done_callback(self._closing.discard)
++
+     async def get(self, dc: int, fallback_dst: str,
+                   worker_domains: List[str]
+                   ) -> Optional[Tuple[RawWebSocket, str]]:
+@@ -263,7 +270,7 @@
+             ws, created, worker_domain = bucket.popleft()
+             age = now - created
+             if self._is_stale(ws, created, now):
+-                asyncio.create_task(self._quiet_close(ws))
++                self._spawn_close(ws)
+                 continue
+             stats.cf_pool_hits += 1
+             log.debug(
+@@ -367,7 +374,7 @@
+ 
+                 if expired:
+                     for ws in expired:
+-                        asyncio.create_task(self._quiet_close(ws))
++                        self._spawn_close(ws)
+                     log.debug("CF worker pool rotated DC%d: %d stale, %d ready",
+                               dc, len(expired), len(bucket))
+ 
+@@ -392,21 +399,18 @@
+             'dc': str(dc),
+         })
+         path = f'/apiws?{query}'
+-        modes = (False,) if proxy_config.disable_secure else (self.try_secure_first, not self.try_secure_first)
++        secure = not proxy_config.disable_secure
+         for worker_domain in self.available_domains(worker_domains):
+-            for attempt, secure in enumerate(modes, 1):
+-                try:
+-                    ws = await RawWebSocket.connect(
+-                        worker_domain, worker_domain, timeout=timeout, path=path, secure=secure)
+-                except Exception as exc:
+-                    log.debug("CF worker connect DC%d via %s for %s failed (tls=%s): %r",
+-                              dc, worker_domain, fallback_dst, secure, exc)
+-                    if attempt < len(modes) and isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+-                        continue
+-                    self.report_failure(worker_domain, exc)
+-                    break
+-                self.try_secure_first = secure
+-                return ws, worker_domain
++            try:
++                ws = await RawWebSocket.connect(
++                    worker_domain, worker_domain, timeout=timeout, path=path, secure=secure)
++            except Exception as exc:
++                log.debug("CF worker connect DC%d via %s for %s failed (tls=%s): %r",
++                          dc, worker_domain, fallback_dst, secure, exc)
++                self.report_failure(worker_domain, exc)
++                continue
++            self.try_secure_first = secure
++            return ws, worker_domain
+         return None
+ 
+     def available_domains(self, worker_domains: List[str]) -> List[str]:
+@@ -476,7 +480,7 @@
+ 
+     def reset(self):
+         loop = asyncio.get_running_loop()
+-        for task in list(self._rotating.values()) + list(self._refilling.values()):
++        for task in list(self._rotating.values()) + list(self._refilling.values()) + list(self._closing):
+             if not task.done() and task.get_loop() is loop:
+                 task.cancel()
+         for bucket in self._idle.values():
+@@ -494,7 +498,7 @@
+         self.try_secure_first = True
+ 
+     async def close(self):
+-        tasks = list(self._rotating.values()) + list(self._refilling.values())
++        tasks = list(self._rotating.values()) + list(self._refilling.values()) + list(self._closing)
+         self.reset()
+         await asyncio.gather(*tasks, return_exceptions=True)
+ 
+--- a/proxy/raw_websocket.py
++++ b/proxy/raw_websocket.py
+@@ -1,6 +1,8 @@
+ import os
+ import logging
+ import base64
++import hashlib
++import hmac
+ import struct
+ import asyncio
+ import socket as _socket
+@@ -25,7 +27,6 @@
+ _XOR_TABLES = tuple(bytes(value ^ key for value in range(256)) for key in range(256))
+ 
+ _ssl_ctx = create_ssl_context()
+-_ssl_ctx_fronting = create_ssl_context(check_hostname=False)
+ 
+ class WsHandshakeError(Exception):
+     def __init__(self, status_code: int, status_line: str,
+@@ -111,13 +112,11 @@
+     async def connect(host: str, domain: str, timeout: float = 10.0,
+                       path: str = '/apiws', *,
+                       sni: Optional[str] = None, secure = True) -> 'RawWebSocket':
+-        ssl_context = _ssl_ctx_fronting if sni else _ssl_ctx
+-
+         if sni is None:
+             sni = domain
+ 
+         port = 443 if secure else 80
+-        tls_options = {'ssl': ssl_context, 'server_hostname': sni} if secure else {}
++        tls_options = {'ssl': _ssl_ctx, 'server_hostname': sni} if secure else {}
+         loop = asyncio.get_running_loop()
+         deadline = loop.time() + timeout
+         writer = None
+@@ -142,13 +141,23 @@
+             )
+ 
+             writer.write(req.encode())
+-            await asyncio.wait_for(writer.drain(), deadline - loop.time())
++            remaining = deadline - loop.time()
++            if remaining <= 0:
++                raise asyncio.TimeoutError
++            await asyncio.wait_for(writer.drain(), remaining)
+ 
+             response_lines: list[str] = []
++            header_bytes = 0
+             while True:
+-                line = await asyncio.wait_for(reader.readline(), deadline - loop.time())
++                remaining = deadline - loop.time()
++                if remaining <= 0:
++                    raise asyncio.TimeoutError
++                line = await asyncio.wait_for(reader.readline(), remaining)
+                 if line in (b'\r\n', b'\n', b''):
+                     break
++                header_bytes += len(line)
++                if len(response_lines) >= 64 or header_bytes > 16384:
++                    raise WsHandshakeError(0, "WebSocket handshake headers too large")
+                 response_lines.append(
+                     line.decode('utf-8', errors='replace').strip())
+ 
+@@ -162,14 +171,19 @@
+             except ValueError:
+                 status_code = 0
+ 
+-            if status_code == 101:
+-                return RawWebSocket(reader, writer)
+-
+             headers: dict[str, str] = {}
+             for hl in response_lines[1:]:
+                 if ':' in hl:
+                     k, v = hl.split(':', 1)
+                     headers[k.strip().lower()] = v.strip()
++
++            if status_code == 101:
++                nonce = ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
++                expected = base64.b64encode(hashlib.sha1(nonce.encode("ascii")).digest()).decode("ascii")
++                received = headers.get("sec-websocket-accept", "")
++                if not received.isascii() or not hmac.compare_digest(received, expected):
++                    raise WsHandshakeError(0, "Invalid WebSocket accept header")
++                return RawWebSocket(reader, writer)
+ 
+             raise WsHandshakeError(status_code, first_line, headers,
+                                     location=headers.get('location'))
+--- a/proxy/tg_ws_proxy.py
++++ b/proxy/tg_ws_proxy.py
+@@ -445,22 +445,10 @@
+         except (OSError, AttributeError):
+             pass
+ 
+-    link_host = get_link_host(proxy_config.host)
+     ftls = proxy_config.fake_tls_domain
+-    dd_link = (f"tg://proxy?server={link_host}"
+-               f"&port={proxy_config.port}"
+-               f"&secret=dd{proxy_config.secret}")
+-    ee_link = ""
+-    if ftls:
+-        domain_hex = ftls.encode('ascii').hex()
+-        ee_link = (f"tg://proxy?server={link_host}"
+-                   f"&port={proxy_config.port}"
+-                   f"&secret=ee{proxy_config.secret}{domain_hex}")
+-
+     log.info("=" * 60)
+     log.info("  Telegram MTProto WS Bridge Proxy")
+     log.info("  Listening on   %s:%d", proxy_config.host, proxy_config.port)
+-    log.info("  Secret:        %s", proxy_config.secret)
+     if ftls:
+         log.info("  Fake TLS:      %s", ftls)
+     log.info("  Target DC IPs:")
+@@ -478,13 +466,6 @@
+     if proxy_config.disable_secure:
+         log.info("  No secure:     enabled (port 80 for CF proxy/worker)")
+     log.info("=" * 60)
+-    log.info("  Connect:")
+-    if ftls:
+-        log.info("    %s", ee_link)
+-    else:
+-        log.info("    %s", dd_link)
+-    log.info("=" * 60)
+-
+     async def log_stats():
+         next_stats = time.monotonic() + 60
+         next_tick = time.monotonic() + 5
+@@ -695,7 +676,6 @@
+             sys.exit(1)
+     else:
+         secret_hex = os.urandom(16).hex()
+-        log.info("Generated secret: %s", secret_hex)
+ 
+     proxy_config.port = args.port
+     proxy_config.host = args.host
+--- a/proxy/utils.py
++++ b/proxy/utils.py
+@@ -166,6 +166,13 @@
+     return context
+ 
+ 
++class _NoRedirect(urllib.request.HTTPRedirectHandler):
++    def redirect_request(self, req, fp, code, msg, headers, newurl):
++        return None
++
++
+ def build_github_opener() -> urllib.request.OpenerDirector:
+     return urllib.request.build_opener(
+-        _PinnedHTTPSHandler(context=create_ssl_context()))
++        urllib.request.ProxyHandler({}),
++        _PinnedHTTPSHandler(context=create_ssl_context()),
++        _NoRedirect())

@@ -1,7 +1,7 @@
-"""Run the bundled headless Flowseal proxy or Kontur's isolated local probe."""
+"""Run the bundled headless Flowseal proxy."""
 import logging
 import os
-import runpy
+import stat
 import sys
 from pathlib import Path
 
@@ -11,12 +11,31 @@ for _blocked in ("pyexpat", "_elementtree", "xml", "xml.parsers", "xml.parsers.e
 
 root = Path(sys.argv.pop(1))
 sys.path.insert(0, str(root / "Modules"))
-secret = os.environ.pop("MENUBAR_TG_SECRET", None)
 
-if sys.argv[1:2] == ["--kontur-probe"] and secret:
-    sys.argv.append(secret)
-    runpy.run_path(str(root / "Resources" / "probe.py"), run_name="__main__")
-    raise SystemExit(0)
+
+def _read_secret_file() -> str | None:
+    key_path = Path.home() / "Library" / "Application Support" / "Kontur" / "telegram.key"
+    try:
+        fd = os.open(str(key_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+            return None
+        raw = os.read(fd, 65).decode("ascii", errors="strict").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+    if len(raw) == 32 and all(c in "0123456789abcdef" for c in raw):
+        return raw
+    return None
+
+
+secret = os.environ.pop("MENUBAR_TG_SECRET", None)
+if not secret and "--secret" not in sys.argv and "--help" not in sys.argv and "-h" not in sys.argv:
+    secret = _read_secret_file()
 
 if secret:
     # This changes Python's internal argument list only. The key never becomes argv at the OS level.
