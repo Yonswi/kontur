@@ -477,7 +477,9 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         if SystemSOCKS.hasBackup && !engines.contains(where: { $0.kind == .zapret && $0.busy }) {
-            try await NetworkAccess.restore(allowInteraction: allowInteraction)
+            let zapret = engines.first { $0.kind == .zapret }
+            let ownedPorts = Set([zapret.flatMap { Int($0.port) }, zapret?.lastRoutedPort].compactMap { $0 })
+            try await NetworkAccess.restore(ports: ownedPorts, allowInteraction: allowInteraction)
         }
         for engine in engines { engine.stop(allowNetworkInteraction: allowInteraction) }
         let deadline = ContinuousClock.now + .seconds(15)

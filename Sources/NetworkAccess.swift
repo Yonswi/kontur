@@ -309,24 +309,27 @@ enum NetworkAccess {
         }
     }
 
-    static func restore(allowInteraction: Bool = false) async throws {
+    static func restore(ports: Set<Int> = [], allowInteraction: Bool = false) async throws {
         let mode = activeMode
         if mode == .daemon {
             do {
                 let restoredViaDaemon = try await transport.restore()
                 activeMode = .none
-                if !restoredViaDaemon && allowInteraction {
+                if !restoredViaDaemon && allowInteraction && !ports.isEmpty {
                     try await Task.detached(priority: .userInitiated) {
-                        if SystemSOCKS.detectConflictingProxies() != nil {
-                            try SystemSOCKS.forceResetStaleBackup(allowInteraction: true)
+                        let ownRoutePresent = ports.contains {
+                            SystemSOCKS.isActive(port: $0) || SystemSOCKS.isConfiguredInPreferences(port: $0)
+                        }
+                        if ownRoutePresent {
+                            try SystemSOCKS.forceResetStaleBackup(ports: ports, allowInteraction: true)
                         }
                     }.value
                 }
             } catch {
                 activeMode = .none
-                if allowInteraction {
+                if allowInteraction && !ports.isEmpty {
                     try await Task.detached(priority: .userInitiated) {
-                        try SystemSOCKS.forceResetStaleBackup(allowInteraction: true)
+                        try SystemSOCKS.forceResetStaleBackup(ports: ports, allowInteraction: true)
                     }.value
                 } else {
                     throw error
@@ -337,10 +340,13 @@ enum NetworkAccess {
                 try SystemSOCKS.restore(allowInteraction: allowInteraction)
             }.value
             activeMode = .none
-        } else if allowInteraction {
+        } else if allowInteraction && !ports.isEmpty {
             try await Task.detached(priority: .userInitiated) {
-                if SystemSOCKS.detectConflictingProxies() != nil {
-                    try SystemSOCKS.forceResetStaleBackup(allowInteraction: true)
+                let ownRoutePresent = ports.contains {
+                    SystemSOCKS.isActive(port: $0) || SystemSOCKS.isConfiguredInPreferences(port: $0)
+                }
+                if ownRoutePresent {
+                    try SystemSOCKS.forceResetStaleBackup(ports: ports, allowInteraction: true)
                 }
             }.value
             activeMode = .none

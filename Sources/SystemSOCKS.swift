@@ -342,7 +342,7 @@ enum SystemSOCKS {
         }
     }
 
-    static func forceResetStaleBackup(allowInteraction: Bool = false) throws {
+    static func forceResetStaleBackup(ports: Set<Int> = [], allowInteraction: Bool = false) throws {
         if case .valid = backupStatus {
             do {
                 try restore(allowInteraction: allowInteraction)
@@ -352,12 +352,16 @@ enum SystemSOCKS {
                 if error.errorDescription == canceled { throw error }
             }
         }
-        for service in primaryNetworkServiceIDs() {
-            try update(service, allowRemovedService: true, allowInteraction: allowInteraction) { settings in
-                guard (settings[enabled] as? NSNumber)?.boolValue == true,
-                      settings[host] as? String == "127.0.0.1" else { return false }
-                for key in keys { settings[key] = nil }
-                return true
+        if !ports.isEmpty {
+            for service in primaryNetworkServiceIDs() {
+                try update(service, allowRemovedService: true, allowInteraction: allowInteraction) { settings in
+                    guard (settings[enabled] as? NSNumber)?.boolValue == true,
+                          settings[host] as? String == "127.0.0.1",
+                          let currentPort = settings[portKey] as? Int,
+                          ports.contains(currentPort) else { return false }
+                    for key in keys { settings[key] = nil }
+                    return true
+                }
             }
         }
         defaults.removeObject(forKey: backupKey)

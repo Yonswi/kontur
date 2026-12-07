@@ -1601,10 +1601,11 @@ final class RepairCoordinator: ObservableObject {
 
         case .resetCorruptedBackup:
             await zapret?.stopAndWait()
+            let ownedPorts = Set([zapret.flatMap { Int($0.port) }, zapret?.lastRoutedPort].compactMap { $0 })
             do {
                 try await Task.detached(priority: .userInitiated) {
                     SystemSOCKS.resetAuthorization()
-                    try SystemSOCKS.forceResetStaleBackup(allowInteraction: true)
+                    try SystemSOCKS.forceResetStaleBackup(ports: ownedPorts, allowInteraction: true)
                 }.value
                 zapret?.appendRepairNote(L10n.text("Cleared corrupted proxy backup", "Очищена повреждённая резервная копия прокси"))
                 return .succeeded(L10n.text("Backup cleaned and route reset", "Запись очищена, маршрут сброшен"))

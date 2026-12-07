@@ -63,7 +63,6 @@ final class Engine: ObservableObject, Identifiable {
     private var isSleeping = false
     private var wakeGraceUntil: ContinuousClock.Instant?
     private var vpnObserver: SystemSOCKS.ProxyRouteObserver?
-    private var holdingRoute = false
     private(set) var lastRoutedPort: Int?
     let resources: URL
     let launcher: URL
@@ -245,7 +244,7 @@ final class Engine: ObservableObject, Identifiable {
             return
         }
         if !Self.isPortAvailable(number) {
-            if kind == .zapret && !holdingRoute, let fallback = resolveAvailableZapretPort(avoiding: number) {
+            if kind == .zapret, let fallback = resolveAvailableZapretPort(avoiding: number) {
                 record(L10n.text("Port \(number) is busy — switched to \(fallback)",
                                  "Порт \(number) занят — переключено на \(fallback)"))
                 port = String(fallback)
@@ -265,7 +264,6 @@ final class Engine: ObservableObject, Identifiable {
         var offerTelegram = openTelegram
         var mayAuthorize = allowNetworkInteraction
         var keepListenerForRestore = false
-        var routeHeld = false
         allowRestoreInteraction = false
         defer {
             if !keepListenerForRestore {
@@ -275,7 +273,6 @@ final class Engine: ObservableObject, Identifiable {
                     stopProcess()
                 }
             }
-            holdingRoute = false
             allowRestoreInteraction = false
             wakeGraceUntil = nil
             requested = false
@@ -291,20 +288,8 @@ final class Engine: ObservableObject, Identifiable {
             : 0
         while !Task.isCancelled {
             if kind == .zapret && SystemSOCKS.isVPNPrimary() {
-                var restored = true
-                if routeHeld {
-                    restored = await restoreSystemRoute(allowInteraction: allowRestoreInteraction)
-                    routeHeld = false
-                    holdingRoute = false
-                    if !restored {
-                        let portNum = Int(port) ?? 0
-                        keepListenerForRestore = SystemSOCKS.isActive(port: portNum)
-                            || SystemSOCKS.isConfiguredInPreferences(port: portNum)
-                            || SystemSOCKS.hasBackup
-                    }
-                }
                 vpnActive = true
-                if restored { set(.off) }
+                set(.off)
                 return
             }
             checkResult = nil
@@ -314,33 +299,8 @@ final class Engine: ObservableObject, Identifiable {
             } else {
                 connected = await launch(ProxyProfile.telegram)
             }
-            if Task.isCancelled {
-                if kind == .zapret && routeHeld {
-                    let restored = await restoreSystemRoute(allowInteraction: allowRestoreInteraction)
-                    routeHeld = false
-                    holdingRoute = false
-                    if !restored {
-                        let portNum = Int(port) ?? 0
-                        keepListenerForRestore = SystemSOCKS.isActive(port: portNum)
-                            || SystemSOCKS.isConfiguredInPreferences(port: portNum)
-                            || SystemSOCKS.hasBackup
-                    }
-                }
-                return
-            }
+            guard !Task.isCancelled else { return }
             if !connected {
-                if kind == .zapret && routeHeld {
-                    let restored = await restoreSystemRoute(allowInteraction: allowRestoreInteraction)
-                    routeHeld = false
-                    holdingRoute = false
-                    if !restored {
-                        let portNum = Int(port) ?? 0
-                        keepListenerForRestore = SystemSOCKS.isActive(port: portNum)
-                            || SystemSOCKS.isConfiguredInPreferences(port: portNum)
-                            || SystemSOCKS.hasBackup
-                        return
-                    }
-                }
                 let reason = state.label
                 await releasePort()
                 guard !Task.isCancelled else { return }
@@ -351,14 +311,7 @@ final class Engine: ObservableObject, Identifiable {
 
             if kind == .zapret {
                 do {
-                    guard let number = Int(port) else {
-                        if routeHeld {
-                            _ = await restoreSystemRoute(allowInteraction: allowRestoreInteraction)
-                            routeHeld = false
-                            holdingRoute = false
-                        }
-                        return
-                    }
+                    guard let number = Int(port) else { return }
                     let session = UUID()
                     lastRoutedPort = number
                     routeSession = session
@@ -382,8 +335,6 @@ final class Engine: ObservableObject, Identifiable {
                             }
                         }
                     }
-                    routeHeld = false
-                    holdingRoute = false
                     for _ in 0..<32 {
                         if Task.isCancelled || routeSession != session || SystemSOCKS.isActive(port: number) { break }
                         try? await Task.sleep(for: .milliseconds(125))
@@ -439,7 +390,6 @@ final class Engine: ObservableObject, Identifiable {
 
             var misses = 0
             var checkImmediately = kind == .telegram
-            var keepRouteForRestart = false
             while !Task.isCancelled && process?.isRunning == true {
                 if kind == .zapret && routeSession == nil { break }
                 if isSleeping {
@@ -509,7 +459,6 @@ final class Engine: ObservableObject, Identifiable {
                        let index = ProxyProfile.zapret.firstIndex(where: { $0.arguments == profile.arguments }) {
                         nextProfile = (index + 1) % ProxyProfile.zapret.count
                     }
-                    keepRouteForRestart = Int(port).map { SystemSOCKS.isConfiguredInPreferences(port: $0) } ?? false
                     record(L10n.text("Switching to the next profile…", "Переключение на следующий профиль…"))
                     break
                 }
@@ -540,42 +489,21 @@ final class Engine: ObservableObject, Identifiable {
                            let index = ProxyProfile.zapret.firstIndex(where: { $0.arguments == profile.arguments }) {
                             nextProfile = (index + 1) % ProxyProfile.zapret.count
                         }
-                        keepRouteForRestart = Int(port).map { SystemSOCKS.isConfiguredInPreferences(port: $0) } ?? false
                         break
                     }
                 }
             }
             if kind == .zapret {
-                let reuseRoute = !Task.isCancelled && keepRouteForRestart
-                    && (Int(port).map { SystemSOCKS.isConfiguredInPreferences(port: $0) } ?? false)
-                if reuseRoute {
-                    routeHeld = true
-                    holdingRoute = true
-                } else {
-                    routeHeld = false
-                    holdingRoute = false
-                    if !(await restoreSystemRoute(allowInteraction: allowRestoreInteraction)) {
-                        let portNum = Int(port) ?? 0
-                        keepListenerForRestore = SystemSOCKS.isActive(port: portNum)
-                            || SystemSOCKS.isConfiguredInPreferences(port: portNum)
-                            || SystemSOCKS.hasBackup
-                        return
-                    }
+                if !(await restoreSystemRoute(allowInteraction: allowRestoreInteraction)) {
+                    let portNum = Int(port) ?? 0
+                    keepListenerForRestore = SystemSOCKS.isActive(port: portNum)
+                        || SystemSOCKS.isConfiguredInPreferences(port: portNum)
+                        || SystemSOCKS.hasBackup
+                    return
                 }
             }
             await releasePort()
-            if !Task.isCancelled { try? await Task.sleep(for: .seconds(keepRouteForRestart ? 0 : 2)) }
-        }
-        if kind == .zapret && routeHeld {
-            let restored = await restoreSystemRoute(allowInteraction: allowRestoreInteraction)
-            routeHeld = false
-            holdingRoute = false
-            if !restored {
-                let portNum = Int(port) ?? 0
-                keepListenerForRestore = SystemSOCKS.isActive(port: portNum)
-                    || SystemSOCKS.isConfiguredInPreferences(port: portNum)
-                    || SystemSOCKS.hasBackup
-            }
+            if !Task.isCancelled { try? await Task.sleep(for: .seconds(1)) }
         }
     }
 
@@ -715,8 +643,9 @@ final class Engine: ObservableObject, Identifiable {
         } else {
             routePort = lastRoutedPort ?? Int(port)
         }
+        let ownedPorts = Set([routePort, lastRoutedPort, Int(port)].compactMap { $0 })
         var problem: String?
-        do { try await NetworkAccess.restore(allowInteraction: allowInteraction) }
+        do { try await NetworkAccess.restore(ports: ownedPorts, allowInteraction: allowInteraction) }
         catch {
             if error is SystemSOCKS.AuthorizationRequired { needsNetworkAuthorization = true }
             problem = error.localizedDescription
@@ -776,7 +705,7 @@ final class Engine: ObservableObject, Identifiable {
             return
         }
         if !Self.isPortAvailable(number) {
-            if kind == .zapret && !holdingRoute, let fallback = resolveAvailableZapretPort(avoiding: number) {
+            if kind == .zapret, let fallback = resolveAvailableZapretPort(avoiding: number) {
                 record(L10n.text("Port \(number) is busy — switched to \(fallback)",
                                  "Порт \(number) занят — переключено на \(fallback)"))
                 port = String(fallback)
