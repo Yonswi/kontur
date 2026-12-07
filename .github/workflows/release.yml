@@ -40,10 +40,10 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          runtime_dmg="$RUNNER_TEMP/Kontur-0.6.12.dmg"
+          runtime_dmg="$RUNNER_TEMP/Kontur-0.6.13.dmg"
           curl --proto '=https' --proto-redir '=https' -fLsS --max-time 120 \
-            https://github.com/Yonswi/kontur/releases/download/v0.6.12/Kontur-0.6.12.dmg -o "$runtime_dmg"
-          printf '%s  %s\n' 62f9281955851ffc07adc0a11a843bd583f84274c3da5173069442cae3a819b1 "$runtime_dmg" | shasum -a 256 -c
+            https://github.com/Yonswi/kontur/releases/download/v0.6.13/Kontur-0.6.13.dmg -o "$runtime_dmg"
+          printf '%s  %s\n' 3a7735c21597fe63829ec9195fc4a847adb06dbd7cf0403598085fdd733def8b "$runtime_dmg" | shasum -a 256 -c
           mount="$RUNNER_TEMP/kontur-runtime"
           hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$runtime_dmg"
           trap 'hdiutil detach "$mount"' EXIT
@@ -188,3 +188,17 @@ jobs:
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body | \
             python3 -c 'import json,pathlib,sys; assert json.load(sys.stdin)["body"].encode() == pathlib.Path("notes.md").read_bytes()'
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+  retire-old-releases:
+    if: github.repository == 'Yonswi/kontur' && github.event.head_commit.message == 'Retire obsolete Kontur releases'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Retire approved tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = v0.6.13
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.6.13" --jq '.assets[] | select(.name == "Kontur-0.6.13.dmg") | .digest')" = sha256:3a7735c21597fe63829ec9195fc4a847adb06dbd7cf0403598085fdd733def8b
+          gh release delete v0.6.12 --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
