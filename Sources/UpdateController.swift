@@ -21,12 +21,13 @@ final class UpdateController: ObservableObject {
     }
 
     func startSchedule() {
+        guard schedule == nil else { return }
         schedule = Task { [weak self] in
-            while !Task.isCancelled {
+            while !Task.isCancelled && self != nil {
                 if UserDefaults.standard.object(forKey: Self.automaticKey) as? Bool ?? true {
                     await self?.check(installAutomatically: true)
                 }
-                try? await Task.sleep(for: .seconds(86_400))
+                try? await Task.sleep(for: .seconds(86_400), tolerance: .seconds(300))
             }
         }
     }

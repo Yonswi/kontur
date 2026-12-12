@@ -72,7 +72,8 @@ enum NetworkAccess {
     private(set) static var legacyRetirementError: String?
 
     static func retireLegacyService() async {
-        guard isInstalled else { return }
+        // The legacy and current services use the same launchd label.
+        guard isInstalled, !isHelperInstalledForCurrentBuild else { return }
         if service.status == .enabled || service.status == .requiresApproval {
             do {
                 try await service.unregister()
@@ -82,7 +83,7 @@ enum NetworkAccess {
                 if serviceError && error.code == Int(kSMErrorJobNotFound) {
                     legacyRetirementError = nil
                 } else {
-                    legacyRetirementError = nil
+                    legacyRetirementError = error.localizedDescription
                 }
             }
         }
@@ -209,8 +210,11 @@ enum NetworkAccess {
         activeMode = .direct
     }
 
-    private static var daemonBrokenInMemory = false
-    static var daemonBrokenForBuild: Bool { daemonBrokenInMemory }
+    private static var daemonRetryAfter: ContinuousClock.Instant?
+    static var daemonBrokenForBuild: Bool {
+        guard let daemonRetryAfter else { return false }
+        return .now < daemonRetryAfter
+    }
 
     static var prefersDirectMode: Bool {
         !hasPackagedService || UserDefaults.standard.bool(forKey: preferDirectKey)
@@ -221,11 +225,11 @@ enum NetworkAccess {
     }
 
     private static func markDaemonBroken() {
-        daemonBrokenInMemory = true
+        daemonRetryAfter = .now + .seconds(30)
     }
 
     static func resetDaemonFallback() {
-        daemonBrokenInMemory = false
+        daemonRetryAfter = nil
         UserDefaults.standard.removeObject(forKey: "network.daemonBrokenFingerprint")
         UserDefaults.standard.removeObject(forKey: preferDirectKey)
     }

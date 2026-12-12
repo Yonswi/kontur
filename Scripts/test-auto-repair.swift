@@ -4,12 +4,16 @@ import Foundation
 @main
 struct AutoRepairTests {
     static func main() async throws {
+        verifyRecoveryBudget()
+        verifyWakeIntent()
         verifyHealthyScenario()
         verifyInstallationAndComponents()
         verifyNetworkAndVPNScenarios()
         await verifyVPNRepairPipeline()
         verifyBackupAndConflictingProxy()
         verifyPortConflicts()
+        verifyExhaustedPortSuggestions()
+        await verifyQuickInspectionIsolation()
         verifyTelegramKeyAndServiceApproval()
         verifyRuntimeDegradedAndPriority()
         verifyParsers()
@@ -17,6 +21,41 @@ struct AutoRepairTests {
         try await verifyLiveSocketInspection()
         verifyPortFinderRanges()
         print("Auto-repair diagnostics, parsers, key recovery and live port inspection passed")
+    }
+
+    private static func verifyRecoveryBudget() {
+        var budget = RecoveryBudget()
+        precondition(budget.allowProfileSweep)
+        precondition(budget.nextDelay() == 5)
+        precondition(!budget.allowProfileSweep)
+        precondition(budget.nextDelay() == 30)
+        precondition(budget.nextDelay() == 120)
+        for _ in 0..<30 { precondition(budget.nextDelay() == nil) }
+        precondition(budget.nextDelay(stableFor: .seconds(300)) == 5)
+        for interval in CheckInterval.allCases {
+            let delays = (0...6).map { RecoveryBudget.checkDelay(misses: $0, interval: interval.rawValue) }
+            precondition(delays[0] == interval.rawValue && delays[1] == 5)
+            precondition(delays.dropFirst(2).allSatisfy { $0 >= interval.rawValue })
+        }
+        print("Bounded restarts, stable recovery and health check cadence passed")
+    }
+
+    @MainActor private static func verifyWakeIntent() {
+        let path = URL(fileURLWithPath: "/nonexistent")
+        let engine = Engine(.zapret, resources: path, launcher: path)
+        engine.handleSystemWake()
+        precondition(!engine.requested && !engine.busy)
+        engine.handleSystemSleep()
+        engine.simulateRequestedVPNTransition(false)
+        engine.simulateRequestedVPNTransition(true)
+        precondition(engine.requested && engine.vpnActive && !engine.systemRouteReady)
+        engine.handleSystemWake()
+        engine.handleSystemSleep()
+        engine.handleSystemWake()
+        precondition(engine.requested && !engine.systemRouteReady)
+        engine.stop()
+        engine.handleSystemWake()
+        precondition(!engine.requested && !engine.busy)
     }
 
     private static func verifyHealthyScenario() {
@@ -217,6 +256,52 @@ struct AutoRepairTests {
         let rootIssue = rRoot.issues.first { $0.id == "port-busy-zapret" }
         precondition(rootIssue?.actions == [.switchEnginePort(engine: .zapret, from: "10808", to: 10880), .restartEngine(engine: .zapret)])
         precondition(rootIssue?.alternative == nil)
+    }
+
+    private static func verifyExhaustedPortSuggestions() {
+        var unavailable = RepairSnapshot()
+        unavailable.suggestedZapretPort = nil
+        unavailable.suggestedTelegramPort = nil
+        unavailable.zapret = EngineSnapshot(kind: .zapret, state: .off, port: "0")
+        unavailable.telegram = EngineSnapshot(kind: .telegram, state: .off, port: "65536")
+        let invalid = RepairAnalyzer.analyze(unavailable)
+        precondition(!invalid.isHealthy && !invalid.hasAutoFixableIssues)
+        precondition(Set(invalid.issues.map(\.id)) == ["invalid-port-zapret", "invalid-port-telegram"])
+        unavailable.zapret = EngineSnapshot(kind: .zapret, state: .off, port: "10880")
+        unavailable.telegram = EngineSnapshot(kind: .telegram, state: .off, port: "10880")
+        let duplicate = RepairAnalyzer.analyze(unavailable)
+        precondition(!duplicate.isHealthy && !duplicate.hasAutoFixableIssues)
+        precondition(duplicate.issues.map(\.id) == ["duplicate-port"])
+    }
+
+    @MainActor private static func verifyQuickInspectionIsolation() async {
+        let path = URL(fileURLWithPath: "/nonexistent")
+        let engine = Engine(.zapret, resources: path, launcher: path)
+        engine.simulateRequestedVPNTransition(false)
+        let coordinator = RepairCoordinator(engines: [engine], openInstaller: {}, openActivity: {})
+        let manual = RepairAnalyzer.analyze(RepairSnapshot())
+        let quick = RepairAnalyzer.analyze(RepairSnapshot(isInstalled: false))
+        var count = 0
+        coordinator.inspectForTest = {
+            count += 1
+            if count > 1 { precondition(!coordinator.scanning) }
+            return count == 1 ? manual : quick
+        }
+        await coordinator.openAndScan(autoStart: false)
+        engine.recordStartupRecoveryFailure(NSError(domain: "test", code: 1))
+        for _ in 0..<40 where coordinator.quickProposal == nil {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        precondition(coordinator.quickProposal != nil && coordinator.report == manual)
+        engine.appendRepairNote("unchanged")
+        try? await Task.sleep(for: .milliseconds(600))
+        precondition(count == 2 && coordinator.report == manual && !coordinator.scanning)
+        engine.clearFailureState()
+        for _ in 0..<40 where coordinator.hasActiveProblem {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        precondition(coordinator.quickProposal == nil && !coordinator.hasActiveProblem && coordinator.report == manual)
+        print("Background diagnostics preserve the manual report, clear resolved issues and skip unchanged issues")
     }
 
     private static func verifyTelegramKeyAndServiceApproval() {

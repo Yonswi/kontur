@@ -4,6 +4,12 @@
 
 ## English
 
+### 0.6.14
+
+- Metro shows Zapret and Telegram on independent lines with service checks at each stop.
+- Redesigned diagnostics, settings and activity. Reduced animation work while the menu is idle.
+- Improved connection recovery after sleep and VPN changes. Added regression checks for automatic repair.
+
 ### 0.6.13
 
 - Added a one-time Touch ID network service setup (`local.kontur.network` LaunchDaemon pinned to Kontur's exact client CDHash): confirm once after installation and Kontur never asks for Touch ID again, automatically restoring macOS SOCKS5 even on crash, quit, or reboot.
@@ -86,6 +92,12 @@
 ---
 
 ## Русский
+
+### 0.6.14
+
+- Новая схема Metro показывает Zapret и Telegram на отдельных линиях. На станциях видны результаты проверок YouTube, Media, Discord и Telegram DC2.
+- Обновили диагностику, настройки и журнал. Снизили нагрузку от анимаций в режиме ожидания.
+- Улучшили восстановление связи после сна и отключения VPN. Добавили тесты автоматической починки.
 
 ### 0.6.13
 

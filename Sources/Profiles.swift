@@ -42,7 +42,7 @@ struct ProxyProfile: Sendable {
     ]
     static let telegram = Self(englishName: "WebSocket · CF and TCP fallback", russianName: "WebSocket · резерв CF и TCP",
                                englishShortName: "WebSocket", russianShortName: "WebSocket",
-                               arguments: ["--pool-size", "2", "--buf-kb", "128"])
+                               arguments: ["--pool-size", "1", "--buf-kb", "128"])
 }
 
 enum CheckInterval: Int, CaseIterable {
@@ -66,14 +66,14 @@ enum CheckInterval: Int, CaseIterable {
 }
 
 enum ProxyCheck {
-    struct Probe: Sendable, Identifiable {
+    struct Probe: Sendable, Identifiable, Equatable {
         let id: String
         let label: String
         let ok: Bool
         let detail: String
     }
 
-    struct Result: Sendable {
+    struct Result: Sendable, Equatable {
         let answered: Int
         let expected: Int
         let detail: String

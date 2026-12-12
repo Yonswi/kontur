@@ -49,7 +49,7 @@ printf '%s\n' "$tg_version" > "$res/telegram.version"
 KONTUR_TG_VERSION="$tg_version" Scripts/build-tg-runtime.sh "$res/TG"
 "$res/TG/Python/bin/python3.12" -I -B Scripts/test-tg-policy.py "$res/TG/Modules"
 clang -Wall -Wextra -mmacosx-version-min=13.0 -arch arm64 Scripts/tg-launch.c -o "$exe/EngineRunner"
-swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" NetworkHelper/Protocol.swift Sources/*.swift -o "$exe/Kontur"
+swiftc -swift-version 6 -Osize -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" NetworkHelper/Protocol.swift Sources/*.swift -o "$exe/Kontur"
 swiftc -swift-version 6 -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
     NetworkHelper/Protocol.swift Sources/L10n.swift Sources/SystemSOCKS.swift Sources/NetworkAccess.swift Sources/NetworkApproval.swift Sources/ProxySwitch.swift Scripts/test-network-approval.swift -o "$work/test-network-approval"
 "$work/test-network-approval"

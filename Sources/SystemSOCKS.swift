@@ -113,10 +113,10 @@ enum SystemSOCKS {
             && settings[portKey] as? Int == port
     }
 
-    static func isConfiguredInPreferences(port: Int) -> Bool {
+    static func isConfiguredInPreferences(port: Int, services: [String] = []) -> Bool {
         guard let prefs = SCPreferencesCreate(nil, "Kontur" as CFString, nil) else { return false }
         SCPreferencesSynchronize(prefs)
-        var serviceIDs = primaryNetworkServiceIDs()
+        var serviceIDs = services.isEmpty ? primaryNetworkServiceIDs() : services
         if serviceIDs.isEmpty, case .valid(let savedService, _) = backupStatus {
             serviceIDs = [savedService]
         }

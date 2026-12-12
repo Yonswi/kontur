@@ -544,64 +544,41 @@ enum RepairAnalyzer {
         let zapretPort = UInt16(snapshot.zapret.port.trimmingCharacters(in: .whitespacesAndNewlines))
         let telegramPort = UInt16(snapshot.telegram.port.trimmingCharacters(in: .whitespacesAndNewlines))
 
-        if zapretPort == nil || (zapretPort ?? 0) < 1024 {
-            portCheckStatus = .error
-            portCheckDetails.append(L10n.text("Zapret port invalid", "Неверный порт Zapret"))
-            if let free = snapshot.suggestedZapretPort {
-                var actions: [RepairActionKind] = [.switchEnginePort(engine: .zapret, from: snapshot.zapret.port, to: free)]
-                if zapretWantsStartOrFailed { actions.append(.restartEngine(engine: .zapret)) }
-                issues.append(RepairIssue(
-                    id: "invalid-port-zapret",
-                    target: .zapret,
-                    severity: .error,
-                    title: L10n.text("Invalid Zapret port", "Некорректный порт Zapret"),
-                    detail: L10n.text("Port «\(snapshot.zapret.port)» must be between 1024 and 65535.", "Порт «\(snapshot.zapret.port)» должен быть от 1024 до 65535."),
-                    proposedFix: L10n.text("Set Zapret port to \(free)", "Назначить порт \(free) для Zapret"),
-                    actions: actions,
-                    alternative: nil,
-                    priority: 7
-                ))
+        func portIssue(_ kind: Engine.Kind, id: String, title: String, detail: String) -> RepairIssue {
+            let engine = kind == .zapret ? snapshot.zapret : snapshot.telegram
+            let free = kind == .zapret ? snapshot.suggestedZapretPort : snapshot.suggestedTelegramPort
+            let restart = kind == .zapret ? zapretWantsStartOrFailed : engine.requested || engine.isFailed
+            var actions: [RepairActionKind] = []
+            let proposal: String
+            if let free {
+                actions.append(.switchEnginePort(engine: kind, from: engine.port, to: free))
+                if restart { actions.append(.restartEngine(engine: kind)) }
+                proposal = L10n.text("Set \(kind.name) port to \(free)", "Назначить порт \(free) для \(kind.name)")
+            } else {
+                proposal = L10n.text("Choose a different free port for \(kind.name) in Settings",
+                                     "Выбери другой свободный порт для \(kind.name) в настройках")
             }
+            return RepairIssue(id: id, target: kind, severity: .error, title: title, detail: detail,
+                               proposedFix: proposal, actions: actions, alternative: nil, priority: 7)
         }
 
-        if telegramPort == nil || (telegramPort ?? 0) < 1024 {
+        for (engine, port) in [(snapshot.zapret, zapretPort), (snapshot.telegram, telegramPort)] where (port ?? 0) < 1024 {
             portCheckStatus = .error
-            portCheckDetails.append(L10n.text("TG WS Proxy port invalid", "Неверный порт TG WS Proxy"))
-            if let free = snapshot.suggestedTelegramPort {
-                var actions: [RepairActionKind] = [.switchEnginePort(engine: .telegram, from: snapshot.telegram.port, to: free)]
-                if snapshot.telegram.requested || snapshot.telegram.isFailed { actions.append(.restartEngine(engine: .telegram)) }
-                issues.append(RepairIssue(
-                    id: "invalid-port-telegram",
-                    target: .telegram,
-                    severity: .error,
-                    title: L10n.text("Invalid TG WS Proxy port", "Некорректный порт TG WS Proxy"),
-                    detail: L10n.text("Port «\(snapshot.telegram.port)» must be between 1024 and 65535.", "Порт «\(snapshot.telegram.port)» должен быть от 1024 до 65535."),
-                    proposedFix: L10n.text("Set TG WS Proxy port to \(free)", "Назначить порт \(free) для TG WS Proxy"),
-                    actions: actions,
-                    alternative: nil,
-                    priority: 7
-                ))
-            }
+            let kind = engine.kind
+            portCheckDetails.append(L10n.text("\(kind.name) port invalid", "Неверный порт \(kind.name)"))
+            issues.append(portIssue(kind, id: "invalid-port-\(kind.rawValue)",
+                                    title: L10n.text("Invalid \(kind.name) port", "Некорректный порт \(kind.name)"),
+                                    detail: L10n.text("Port «\(engine.port)» must be between 1024 and 65535.",
+                                                      "Порт «\(engine.port)» должен быть от 1024 до 65535.")))
         }
 
-        if let zapretPort, let telegramPort, zapretPort >= 1024, zapretPort == telegramPort {
+        if let zapretPort, zapretPort >= 1024, zapretPort == telegramPort {
             portCheckStatus = .error
             portCheckDetails.append(L10n.text("Port \(zapretPort) shared by both proxies", "Оба прокси делят порт \(zapretPort)"))
-            if let free = snapshot.suggestedZapretPort {
-                var actions: [RepairActionKind] = [.switchEnginePort(engine: .zapret, from: String(zapretPort), to: free)]
-                if zapretWantsStartOrFailed { actions.append(.restartEngine(engine: .zapret)) }
-                issues.append(RepairIssue(
-                    id: "duplicate-port",
-                    target: .zapret,
-                    severity: .error,
-                    title: L10n.text("Zapret and TG WS Proxy use the same port", "У Zapret и TG WS Proxy одинаковый порт"),
-                    detail: L10n.text("Both components are set to port \(zapretPort).", "Оба компонента настроены на порт \(zapretPort)."),
-                    proposedFix: L10n.text("Move Zapret to free port \(free)", "Переключить Zapret на свободный порт \(free)"),
-                    actions: actions,
-                    alternative: nil,
-                    priority: 7
-                ))
-            }
+            issues.append(portIssue(.zapret, id: "duplicate-port",
+                                    title: L10n.text("Both proxies use the same port", "У обоих прокси одинаковый порт"),
+                                    detail: L10n.text("Both components are set to port \(zapretPort).",
+                                                      "Оба компонента настроены на порт \(zapretPort).")))
         }
 
         for kind in Engine.Kind.allCases {
@@ -729,15 +706,15 @@ enum RepairAnalyzer {
                 id: "service",
                 title: L10n.text("macOS proxy control", "Управление прокси macOS"),
                 status: .warning,
-                detail: L10n.text("macOS is waiting for permission to run the network service",
-                                  "macOS ждёт разрешения на запуск сетевой службы")
+                detail: L10n.text("The network service is unavailable",
+                                  "Сетевая служба недоступна")
             ))
             issues.append(RepairIssue(
                 id: "network-service-blocked",
                 target: .zapret,
                 severity: .error,
-                title: L10n.text("Network service needs approval", "Сетевая служба требует разрешения"),
-                detail: L10n.text("macOS has not granted background helper execution for Kontur.", "macOS ещё не разрешила фоновую сетевую службу Kontur."),
+                title: L10n.text("Check the network service", "Проверь сетевую службу"),
+                detail: L10n.text("Kontur cannot confirm the background service is available.", "Kontur не удалось подтвердить, что фоновая служба доступна."),
                 proposedFix: L10n.text("Approve the network service and start Zapret", "Разрешить сетевую службу и запустить Zapret"),
                 actions: [.openInstaller],
                 alternative: nil,
@@ -750,7 +727,9 @@ enum RepairAnalyzer {
                 status: .ok,
                 detail: snapshot.usingDirectMode
                     ? L10n.text("Direct Mode (Touch ID / Admin)", "Прямой режим (Touch ID)")
-                    : L10n.text("Background Network Service ready", "Фоновая сетевая служба готова")
+                    : snapshot.daemonStatusBlocked
+                        ? L10n.text("Network service unavailable", "Сетевая служба недоступна")
+                        : L10n.text("Background Network Service ready", "Фоновая сетевая служба готова")
             ))
         }
 
@@ -861,13 +840,19 @@ enum RepairSystemInspector {
         ("sfa.mac", "Sing-box"),
     ]
 
+    nonisolated static func networkServiceLoaded() async -> Bool {
+        let result = await runProcess("/bin/launchctl", arguments: ["print", "system/" + konturNetworkServiceName],
+                                      timeout: .seconds(2))
+        return result?.status == 0
+    }
+
     nonisolated static func runProcess(
         _ executable: String,
         arguments: [String],
         timeout: Duration = .seconds(5)
     ) async -> (status: Int32, stdout: String)? {
         guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
-        return await Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .utility) { () -> (Int32, String)? in
             guard !Task.isCancelled else { return nil }
             let process = Process()
             let output = Pipe()
@@ -925,7 +910,12 @@ enum RepairSystemInspector {
             let data = await readTask.value
             try? reader.close()
             return (status!, String(decoding: data, as: UTF8.self))
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     nonisolated static func parseLsofOutput(_ text: String, currentUID: uid_t) -> (pid: pid_t, name: String, uid: uid_t)? {
@@ -1120,6 +1110,7 @@ final class RepairCoordinator: ObservableObject {
 
     private var cancellables: Set<AnyCancellable> = []
     private var quickCheckTask: Task<Void, Never>?
+    private var quickCheckPending = false
     private var repairTask: Task<Void, Never>?
     private var dismissedSignature: String?
     private var lastEvaluatedSignature: String?
@@ -1152,7 +1143,7 @@ final class RepairCoordinator: ObservableObject {
     }
 
     func openAndScan(autoStart: Bool) async {
-        if repairing { return }
+        guard !repairing, !scanning else { return }
         outcome = nil
         steps = []
         if autoStart {
@@ -1183,18 +1174,36 @@ final class RepairCoordinator: ObservableObject {
 
     @discardableResult
     func scan(includeInternetCheck: Bool = true) async -> RepairReport {
-#if AUTO_REPAIR_TEST
-        if let inspectForTest { return inspectForTest() }
-#endif
         activeScanCount += 1
         scanToken &+= 1
         let myToken = scanToken
         scanning = true
         defer {
-            activeScanCount = max(0, activeScanCount - 1)
+            activeScanCount -= 1
             scanning = activeScanCount > 0
+            if quickCheckPending { scheduleQuickEvaluation() }
         }
 
+        // A foreground scan owns the visible report. Drain any background
+        // inspection before launching another set of system utilities.
+        quickCheckTask?.cancel()
+        await quickCheckTask?.value
+        let signature = quickSignature
+        let analyzed = await inspect(includeInternetCheck: includeInternetCheck)
+        if !Task.isCancelled && myToken == scanToken {
+            report = analyzed
+            hasActiveProblem = !analyzed.isHealthy
+            if let signature, signature == quickSignature {
+                publishProposal(analyzed, signature: signature)
+            }
+        }
+        return analyzed
+    }
+
+    private func inspect(includeInternetCheck: Bool) async -> RepairReport {
+#if AUTO_REPAIR_TEST
+        if let inspectForTest { return inspectForTest() }
+#endif
         let zapret = engines.first { $0.kind == .zapret } ?? Engine(.zapret, resources: Bundle.main.resourceURL!, launcher: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/EngineRunner"))
         let telegram = engines.first { $0.kind == .telegram } ?? Engine(.telegram, resources: Bundle.main.resourceURL!, launcher: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/EngineRunner"))
 
@@ -1221,7 +1230,9 @@ final class RepairCoordinator: ObservableObject {
         do { _ = try TelegramSecret.existing() }
         catch { telegramKeyError = error.localizedDescription }
 
-        let daemonStatusBlocked = NetworkAccess.hasPackagedService && (NetworkAccess.daemonBrokenForBuild || !NetworkAccess.isHelperInstalledForCurrentBuild)
+        let loaded = await RepairSystemInspector.networkServiceLoaded()
+        let daemonStatusBlocked = NetworkAccess.hasPackagedService
+            && (!loaded || NetworkAccess.daemonBrokenForBuild || !NetworkAccess.isHelperInstalledForCurrentBuild)
         let usingDirectMode = NetworkAccess.prefersDirectMode
 
         async let nativeVPNTask: String? = RepairSystemInspector.detectNativeVPNService(serviceID: vpnRoute?.serviceID)
@@ -1231,8 +1242,8 @@ final class RepairCoordinator: ObservableObject {
         async let orphansTask = RepairSystemInspector.detectOrphanedProcesses(managedPIDs: managedPIDs)
 
         var occupied: [Engine.Kind: PortConflictSnapshot] = [:]
-        let zapretPortNum = UInt16(zapretSnap.port)
-        let tgPortNum = UInt16(telegramSnap.port)
+        let zapretPortNum = UInt16(zapretSnap.port.trimmingCharacters(in: .whitespacesAndNewlines))
+        let tgPortNum = UInt16(telegramSnap.port.trimmingCharacters(in: .whitespacesAndNewlines))
         var blocked = Set([zapretPortNum, tgPortNum].compactMap { $0 })
 
         for (engine, snap) in [(zapret, zapretSnap), (telegram, telegramSnap)] {
@@ -1242,7 +1253,7 @@ final class RepairCoordinator: ObservableObject {
             let available = await Task.detached(priority: .utility) { Engine.isPortAvailable(portNum) }.value
             if !available {
                 let holder = await RepairSystemInspector.inspectPortHolder(portNum)
-                if !engine.busy && holder?.pid != engine.runningPID {
+                if !engine.busy && engine.runningPID == nil && engine.port == snap.port {
                     let kind = engine.kind
                     let blockedSnapshot = blocked
                     let suggested = await Task.detached(priority: .utility) {
@@ -1254,13 +1265,17 @@ final class RepairCoordinator: ObservableObject {
             }
         }
 
+        // A normal scan never needs to bind additional sockets. Occupied
+        // ports already have their own suggestion in the conflict above.
         let blockedForDefaults = blocked
-        async let freeZapretTask = Task.detached(priority: .utility) {
+        let needsZapret = (zapretPortNum ?? 0) < 1024 || zapretPortNum == tgPortNum
+        let needsTelegram = (tgPortNum ?? 0) < 1024
+        let freeZapret = needsZapret ? await Task.detached(priority: .utility) {
             Engine.findAvailablePort(for: .zapret, avoiding: blockedForDefaults)
-        }.value
-        async let freeTelegramTask = Task.detached(priority: .utility) {
+        }.value : nil
+        let freeTelegram = needsTelegram ? await Task.detached(priority: .utility) {
             Engine.findAvailablePort(for: .telegram, avoiding: blockedForDefaults)
-        }.value
+        }.value : nil
 
         let snapshot = RepairSnapshot(
             timestamp: Date(),
@@ -1280,22 +1295,17 @@ final class RepairCoordinator: ObservableObject {
             daemonStatusBlocked: daemonStatusBlocked,
             usingDirectMode: usingDirectMode,
             zapretRouteActive: zapretRouteActive,
-            suggestedZapretPort: await freeZapretTask,
-            suggestedTelegramPort: await freeTelegramTask,
+            suggestedZapretPort: freeZapret,
+            suggestedTelegramPort: freeTelegram,
             zapret: zapretSnap,
             telegram: telegramSnap
         )
 
-        let analyzed = RepairAnalyzer.analyze(snapshot)
-        if !Task.isCancelled && myToken == scanToken {
-            report = analyzed
-            hasActiveProblem = !analyzed.isHealthy
-        }
-        return analyzed
+        return RepairAnalyzer.analyze(snapshot)
     }
 
     func runRepair(customActions: [RepairActionKind]? = nil) async {
-        guard !repairing else { return }
+        guard !repairing, !scanning else { return }
         quickCheckTask?.cancel()
         repairing = true
         outcome = nil
@@ -1318,51 +1328,54 @@ final class RepairCoordinator: ObservableObject {
     }
 
     private func scheduleQuickEvaluation() {
-        quickCheckTask?.cancel()
+        quickCheckPending = true
+        guard !scanning, !repairing, quickCheckTask == nil else { return }
         quickCheckTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, let self else { return }
-            await self.evaluateQuickProposal()
+            defer { self?.quickCheckTask = nil }
+            while self?.quickCheckPending == true && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250), tolerance: .milliseconds(50))
+                guard let self, !Task.isCancelled, !scanning, !repairing else { return }
+                quickCheckPending = false
+                await evaluateQuickProposal()
+            }
         }
     }
 
-    private func evaluateQuickProposal() async {
-        if repairing { return }
+    private var quickSignature: String? {
         let signatures = engines.compactMap(\.issueSignature)
-        let hasStaleBackup = SystemSOCKS.hasBackup && !(engines.first { $0.kind == .zapret }?.requested ?? false)
-        let currentSig: String? = {
-            if !signatures.isEmpty { return signatures.joined(separator: "|") }
-            if hasStaleBackup { return "backup:stale" }
-            return nil
-        }()
+        if !signatures.isEmpty { return signatures.joined(separator: "|") }
+        guard let zapret = engines.first(where: { $0.kind == .zapret }),
+              !zapret.requested, SystemSOCKS.hasBackup else { return nil }
+        return "backup:stale"
+    }
 
-        guard let currentSig else {
+    private func evaluateQuickProposal() async {
+        guard let currentSig = quickSignature else {
             dismissedSignature = nil
             lastEvaluatedSignature = nil
-            dismissedJustNow = false
-            quickProposal = nil
-            hasActiveProblem = false
+            if dismissedJustNow { dismissedJustNow = false }
+            if quickProposal != nil { quickProposal = nil }
+            if hasActiveProblem { hasActiveProblem = false }
             return
         }
-
-        hasActiveProblem = true
+        guard currentSig != lastEvaluatedSignature else { return }
         if currentSig == dismissedSignature {
-            quickProposal = nil
+            if quickProposal != nil { quickProposal = nil }
             return
         }
-        if currentSig == lastEvaluatedSignature && quickProposal != nil {
-            return
-        }
+        let quickReport = await inspect(includeInternetCheck: false)
+        guard !Task.isCancelled, !scanning, !repairing, currentSig == quickSignature else { return }
+        let problem = !quickReport.isHealthy
+        if hasActiveProblem != problem { hasActiveProblem = problem }
+        publishProposal(quickReport, signature: currentSig)
+    }
 
-        let quickReport = await scan(includeInternetCheck: false)
-        guard !Task.isCancelled else { return }
-        if quickReport.isHealthy {
-            lastEvaluatedSignature = nil
-            quickProposal = nil
-            hasActiveProblem = false
+    private func publishProposal(_ quickReport: RepairReport, signature currentSig: String) {
+        lastEvaluatedSignature = currentSig
+        guard !quickReport.isHealthy, currentSig != dismissedSignature else {
+            if quickProposal != nil { quickProposal = nil }
             return
         }
-        lastEvaluatedSignature = currentSig
         quickProposal = QuickRepairProposal(
             signature: currentSig,
             headline: quickReport.summaryHeadline,

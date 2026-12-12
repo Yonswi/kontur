@@ -3,6 +3,31 @@ import Darwin
 import ServiceManagement
 import SwiftUI
 
+// Only a lost listener, lost route or failed launch consumes a restart.
+// An external service outage only changes the cadence of health checks.
+struct RecoveryBudget {
+    private var failures = 0
+    var allowProfileSweep: Bool { failures == 0 }
+
+    mutating func nextDelay(stableFor uptime: Duration = .zero) -> Int? {
+        if uptime >= .seconds(300) { failures = 0 }
+        let delays = [5, 30, 120]
+        guard failures < delays.count else { return nil }
+        defer { failures += 1 }
+        return delays[failures]
+    }
+
+    static func checkDelay(misses: Int, interval: Int) -> Int {
+        switch misses {
+        case 0: interval
+        case 1: 5
+        case 2: max(30, interval)
+        case 3: max(60, interval)
+        default: max(120, interval)
+        }
+    }
+}
+
 @MainActor
 final class Engine: ObservableObject, Identifiable {
     enum State: Equatable {
@@ -61,7 +86,11 @@ final class Engine: ObservableObject, Identifiable {
     private var forceNextProfile = false
     private var allowRestoreInteraction = false
     private var isSleeping = false
-    private var wakeGraceUntil: ContinuousClock.Instant?
+    private var networkGeneration = 0
+    private var pendingWake = false
+    @Published private(set) var waitingForNetwork = false
+    private var routedServices: [String] = []
+    private var networkWait: Task<Void, Never>?
     private var vpnObserver: SystemSOCKS.ProxyRouteObserver?
     private(set) var lastRoutedPort: Int?
     let resources: URL
@@ -85,28 +114,35 @@ final class Engine: ObservableObject, Identifiable {
             vpnActive = SystemSOCKS.isVPNPrimary()
             vpnObserver = SystemSOCKS.ProxyRouteObserver { [weak self] in
                 let active = SystemSOCKS.isVPNPrimary()
-                Task { @MainActor in self?.updateVPNState(active) }
+                Task { @MainActor in
+                    self?.updateVPNState(active)
+                    self?.networkWait?.cancel()
+                }
             }
         }
     }
 
     private func updateVPNState(_ active: Bool) {
         guard kind == .zapret else { return }
-        if vpnActive != active {
-            vpnActive = active
-        }
-        if active {
-            if requested || busy {
-                stop()
-            } else if case .failed = state {
-                state = .off
-            }
-        } else {
-            if case .failed(let message) = state, message.localizedCaseInsensitiveContains("vpn") {
-                state = .off
-            }
+        guard vpnActive != active else { return }
+        vpnActive = active
+        // VPN transitions must not discard the user's intent or tear down a
+        // listener still referenced by Wi-Fi while a tunnel owns the route.
+        if requested {
+            networkGeneration &+= 1
+            pendingWake = true
+            systemRouteReady = false
+            checkResult = nil
+            healthDelay?.cancel()
         }
     }
+
+    #if AUTO_REPAIR_TEST
+    func simulateRequestedVPNTransition(_ active: Bool) {
+        requested = true
+        updateVPNState(active)
+    }
+    #endif
 
     var busy: Bool { process != nil || supervisor != nil || approvalTask != nil || restoringNetwork }
     var runningPID: pid_t? { process?.isRunning == true ? process?.processIdentifier : nil }
@@ -160,13 +196,73 @@ final class Engine: ObservableObject, Identifiable {
 
     func handleSystemSleep() {
         isSleeping = true
+        networkGeneration &+= 1
+        healthDelay?.cancel()
     }
 
     func handleSystemWake() {
         isSleeping = false
-        wakeGraceUntil = ContinuousClock.now + .seconds(15)
-        if requested && state == .running {
-            healthDelay?.cancel()
+        networkWait?.cancel()
+        if kind == .zapret { updateVPNState(SystemSOCKS.isVPNPrimary()) }
+        guard requested else { return }
+        networkGeneration &+= 1
+        pendingWake = true
+        systemRouteReady = false
+        checkResult = nil
+        healthDelay?.cancel()
+        record(L10n.text("Awake, checking network", "После сна проверяем сеть"))
+    }
+
+    private func waitForNetwork(requireRoute: Bool = false, monitoring listener: Process? = nil) async {
+        var telegramObserver: SystemSOCKS.ProxyRouteObserver?
+        defer {
+            telegramObserver?.invalidate()
+            if waitingForNetwork { waitingForNetwork = false }
+        }
+        var stableSince: ContinuousClock.Instant?
+        var generation = networkGeneration
+        while !Task.isCancelled {
+            if let listener, process !== listener || !listener.isRunning { return }
+            if generation != networkGeneration {
+                generation = networkGeneration
+                stableSince = nil
+            }
+            if !isSleeping {
+                if kind == .zapret { updateVPNState(SystemSOCKS.isVPNPrimary()) }
+                if !vpnActive && !SystemSOCKS.primaryNetworkServiceIDs().isEmpty {
+                    let start = stableSince ?? .now
+                    stableSince = start
+                    let elapsed = start.duration(to: .now)
+                    if !pendingWake || elapsed >= .seconds(2) {
+                        if !requireRoute || SystemSOCKS.isActive(port: Int(port) ?? 0)
+                            || elapsed >= .seconds(15) { return }
+                    }
+                } else {
+                    stableSince = nil
+                    pendingWake = true
+                }
+            }
+            if !waitingForNetwork {
+                waitingForNetwork = true
+                checkResult = nil
+                systemRouteReady = false
+            }
+            // Poll only during the short settling window. While offline the
+            // dynamic store wakes us on a change; a timeout covers missed events.
+            if stableSince != nil && !isSleeping {
+                try? await Task.sleep(for: .milliseconds(500))
+            } else {
+                if kind == .telegram && telegramObserver == nil {
+                    telegramObserver = SystemSOCKS.ProxyRouteObserver { [weak self] in
+                        Task { @MainActor in self?.networkWait?.cancel() }
+                    }
+                    continue // Recheck after registering, closing the notification race.
+                }
+                let delay = Task<Void, Never> { try? await Task.sleep(for: .seconds(15), tolerance: .seconds(1)) }
+                networkWait = delay
+                await delay.value
+                networkWait = nil
+            }
         }
     }
 
@@ -232,19 +328,14 @@ final class Engine: ObservableObject, Identifiable {
                 set(.failed(L10n.text("Move Kontur to Applications and open it from there", "Перемести Kontur в папку «Программы» и открой оттуда")))
                 return
             }
-            if SystemSOCKS.isVPNPrimary() {
-                vpnActive = true
-                set(.off)
-                return
-            }
-            vpnActive = false
+            vpnActive = SystemSOCKS.isVPNPrimary()
         }
         guard var number = UInt16(port), number >= 1024 else {
             set(.failed(L10n.text("Enter a port from 1024 to 65535", "Укажите порт от 1024 до 65535")))
             return
         }
         if !Self.isPortAvailable(number) {
-            if kind == .zapret, let fallback = resolveAvailableZapretPort(avoiding: number) {
+            if kind == .zapret, !SystemSOCKS.hasBackup, let fallback = resolveAvailableZapretPort(avoiding: number) {
                 record(L10n.text("Port \(number) is busy — switched to \(fallback)",
                                  "Порт \(number) занят — переключено на \(fallback)"))
                 port = String(fallback)
@@ -258,6 +349,22 @@ final class Engine: ObservableObject, Identifiable {
         supervisor = Task { [weak self] in
             await self?.supervise(openTelegram: openTelegram, allowNetworkInteraction: allowNetworkInteraction)
         }
+    }
+
+    private var savedDirectService: String? {
+        guard kind == .zapret, case .valid(let service, let saved) = SystemSOCKS.backupStatus,
+              saved == Int(port), SystemSOCKS.isConfiguredInPreferences(port: saved, services: [service])
+        else { return nil }
+        return service
+    }
+
+    private var canKeepMonitoring: Bool {
+        guard !Task.isCancelled, requested, needsNetworkAuthorization,
+              NetworkAccess.activeMode == .direct, process?.isRunning == true,
+              let service = savedDirectService, routedServices.contains(service),
+              let number = Int(port) else { return false }
+        return isSleeping || vpnActive || SystemSOCKS.primaryNetworkServiceIDs().isEmpty
+            || SystemSOCKS.isActive(port: number)
     }
 
     private func supervise(openTelegram: Bool, allowNetworkInteraction: Bool) async {
@@ -274,7 +381,8 @@ final class Engine: ObservableObject, Identifiable {
                 }
             }
             allowRestoreInteraction = false
-            wakeGraceUntil = nil
+            pendingWake = false
+            forceNextProfile = false
             requested = false
             selecting = false
             checkResult = nil
@@ -286,46 +394,76 @@ final class Engine: ObservableObject, Identifiable {
         var nextProfile = kind == .zapret
             ? max(0, min(UserDefaults.standard.integer(forKey: Self.lastProfileKey), ProxyProfile.zapret.count - 1))
             : 0
+        var recovery = RecoveryBudget()
+        var retriedHelper = false
         while !Task.isCancelled {
-            if kind == .zapret && SystemSOCKS.isVPNPrimary() {
-                vpnActive = true
-                set(.off)
-                return
+            let savedService = savedDirectService
+            let savedRoute = savedService != nil
+            if let savedService { routedServices = [savedService] }
+            // A saved direct route already points to us. Bind before waiting
+            // for connectivity, without rotating profiles under a live route.
+            if !savedRoute {
+                await waitForNetwork()
+                pendingWake = false
             }
+            guard !Task.isCancelled else { return }
+            let generation = networkGeneration
             checkResult = nil
             let connected: Bool
-            if kind == .zapret {
-                connected = await selectZapret(startingAt: nextProfile)
+            if savedRoute && process?.isRunning == true && needsNetworkAuthorization {
+                // A denied background restore left our original listener in place.
+                // Keep its actual profile and supervise it again without rebinding.
+                needsNetworkAuthorization = false
+                set(.running)
+                connected = true
+            } else if savedRoute {
+                connected = await launch(ProxyProfile.zapret[nextProfile])
+            } else if kind == .zapret {
+                connected = await selectZapret(startingAt: nextProfile, sweep: recovery.allowProfileSweep)
             } else {
                 connected = await launch(ProxyProfile.telegram)
+            }
+            if savedRoute && (Task.isCancelled || !connected) {
+                if !(await restoreSystemRoute(allowInteraction: allowRestoreInteraction)) {
+                    keepListenerForRestore = process?.isRunning == true
+                    return
+                }
             }
             guard !Task.isCancelled else { return }
             if !connected {
                 let reason = state.label
                 await releasePort()
                 guard !Task.isCancelled else { return }
-                set(.failed(reason + L10n.text(" · retrying in 30s", " · повтор через 30 с")))
-                try? await Task.sleep(for: .seconds(30))
+                if generation != networkGeneration || isSleeping { continue }
+                guard let delay = recovery.nextDelay() else {
+                    set(.failed(reason + L10n.text(" · automatic retries stopped", " · автоповторы остановлены")))
+                    return
+                }
+                await pauseBeforeRetry(seconds: max(30, delay), reason: reason)
                 continue
             }
 
             if kind == .zapret {
                 do {
                     guard let number = Int(port) else { return }
+                    guard let listener = process, listener.isRunning else {
+                        throw NetworkAccess.Failure(L10n.text("Local proxy stopped", "Локальный прокси остановлен"))
+                    }
                     let session = UUID()
                     lastRoutedPort = number
                     routeSession = session
                     let allowInteraction = mayAuthorize
                     mayAuthorize = false
-                    let adoptedRoute: Bool = {
-                        guard NetworkAccess.usingDirectMode,
-                              case .valid(_, let savedPort) = SystemSOCKS.backupStatus,
-                              savedPort == number else { return false }
-                        return SystemSOCKS.isConfiguredInPreferences(port: number)
-                    }()
+                    let adoptedRoute = savedRoute
                     if adoptedRoute {
                         NetworkAccess.adoptDirectRoute()
                     } else {
+                        await waitForNetwork(monitoring: listener)
+                        guard !Task.isCancelled else { return }
+                        guard process === listener, listener.isRunning else {
+                            throw NetworkAccess.Failure(L10n.text("Local proxy stopped", "Локальный прокси остановлен"))
+                        }
+                        routedServices = SystemSOCKS.primaryNetworkServiceIDs()
                         try await NetworkAccess.enable(port: number, allowInteraction: allowInteraction) { [weak self] in
                             Task { @MainActor in
                                 guard let self, self.routeSession == session else { return }
@@ -336,17 +474,24 @@ final class Engine: ObservableObject, Identifiable {
                         }
                     }
                     for _ in 0..<32 {
+                        if pendingWake || isSleeping || vpnActive {
+                            await waitForNetwork(requireRoute: true, monitoring: listener)
+                            pendingWake = false
+                            break
+                        }
                         if Task.isCancelled || routeSession != session || SystemSOCKS.isActive(port: number) { break }
                         try? await Task.sleep(for: .milliseconds(125))
                     }
                     if !Task.isCancelled {
-                        guard routeSession == session,
-                              SystemSOCKS.isActive(port: number) || (adoptedRoute && SystemSOCKS.isConfiguredInPreferences(port: number)) else {
+                        guard process === listener, listener.isRunning, routeSession == session,
+                              SystemSOCKS.isActive(port: number) else {
                             throw NetworkAccess.Failure(L10n.text("macOS is not using SOCKS5 for this network", "macOS не использует системный SOCKS5 этой сети"))
                         }
+                        retriedHelper = false
                         systemRouteReady = true
                         if let profile = currentProfile,
                            let index = ProxyProfile.zapret.firstIndex(where: { $0.arguments == profile.arguments }) {
+                            nextProfile = index
                             UserDefaults.standard.set(index, forKey: Self.lastProfileKey)
                         }
                         if adoptedRoute {
@@ -362,11 +507,24 @@ final class Engine: ObservableObject, Identifiable {
                     let message = error.localizedDescription
                     if await restoreSystemRoute(activationUncertain: true, allowInteraction: allowRestoreInteraction) {
                         await releasePort()
-                        if !Task.isCancelled { set(.failed(message)) }
+                        if !Task.isCancelled {
+                            if !retriedHelper && NetworkAccess.daemonBrokenForBuild
+                                && (needsNetworkAuthorization || NetworkAccess.isDaemonInfrastructureFailure(error)) {
+                                retriedHelper = true
+                                needsNetworkAuthorization = false
+                                set(.failed(L10n.text("Retrying network service in 30s", "Повтор подключения к сетевой службе через 30 с")))
+                                try? await Task.sleep(for: .seconds(30))
+                                continue
+                            }
+                            if !needsNetworkAuthorization && (generation != networkGeneration || isSleeping || vpnActive) {
+                                continue
+                            }
+                            set(.failed(message))
+                        }
                     } else {
                         let portNum = Int(port) ?? 0
                         keepListenerForRestore = SystemSOCKS.isActive(port: portNum)
-                            || SystemSOCKS.isConfiguredInPreferences(port: portNum)
+                            || SystemSOCKS.isConfiguredInPreferences(port: portNum, services: routedServices)
                             || SystemSOCKS.hasBackup
                     }
                     return
@@ -388,62 +546,42 @@ final class Engine: ObservableObject, Identifiable {
                 }
             }
 
+            let started = ContinuousClock.now
+            var manualSwitch = false
             var misses = 0
-            var checkImmediately = kind == .telegram
-            while !Task.isCancelled && process?.isRunning == true {
+            var checkImmediately = kind == .telegram || savedRoute || generation != networkGeneration
+            while !Task.isCancelled, let listener = process, listener.isRunning {
+                await waitForNetwork(monitoring: listener)
+                guard !Task.isCancelled, process?.isRunning == true else { break }
                 if kind == .zapret && routeSession == nil { break }
-                if isSleeping {
-                    try? await Task.sleep(for: .milliseconds(500))
-                    continue
-                }
-                if let deadline = wakeGraceUntil {
-                    let expectedPort = Int(port)
-                    let isZapret = kind == .zapret
-                    while !Task.isCancelled && !isSleeping && ContinuousClock.now < deadline {
-                        let networkReady = await Task.detached(priority: .utility) {
-                            let hasNetwork = !SystemSOCKS.primaryNetworkServiceIDs().isEmpty
-                            if !hasNetwork { return false }
-                            if isZapret, let expectedPort, SystemSOCKS.isConfiguredInPreferences(port: expectedPort) {
-                                return SystemSOCKS.isActive(port: expectedPort)
-                            }
-                            return true
-                        }.value
-                        if networkReady { break }
-                        try? await Task.sleep(for: .milliseconds(500))
-                    }
-                    wakeGraceUntil = nil
+                if pendingWake {
+                    pendingWake = false
                     misses = 0
                     checkImmediately = true
-                    guard !Task.isCancelled, process?.isRunning == true else { break }
                 }
                 if !checkImmediately {
-                    let seconds = misses == 1 ? 5 : CheckInterval.saved.rawValue
+                    let seconds = RecoveryBudget.checkDelay(misses: misses, interval: CheckInterval.saved.rawValue)
                     let expectedPort = Int(port)
                     let isZapret = kind == .zapret
                     let delay = Task<Void, Never> { [weak self] in
                         if isZapret, let expectedPort {
                             let observer = SystemSOCKS.ProxyRouteObserver { [weak self] in
-                                if !SystemSOCKS.primaryNetworkServiceIDs().isEmpty
-                                    && !SystemSOCKS.isActive(port: expectedPort)
-                                    && !SystemSOCKS.isConfiguredInPreferences(port: expectedPort) {
+                                if !SystemSOCKS.isActive(port: expectedPort) {
                                     Task { @MainActor in
                                         guard let self, !self.isSleeping else { return }
-                                        if let grace = self.wakeGraceUntil, ContinuousClock.now < grace { return }
                                         self.healthDelay?.cancel()
                                     }
                                 }
                             }
                             defer { observer.invalidate() }
                             let routePresent = await Task.detached(priority: .utility) {
-                                SystemSOCKS.primaryNetworkServiceIDs().isEmpty
-                                    || SystemSOCKS.isActive(port: expectedPort)
-                                    || SystemSOCKS.isConfiguredInPreferences(port: expectedPort)
+                                SystemSOCKS.isActive(port: expectedPort)
                             }.value
                             if routePresent && !Task.isCancelled {
-                                _ = try? await Task.sleep(for: .seconds(seconds))
+                                _ = try? await Task.sleep(for: .seconds(seconds), tolerance: .seconds(1))
                             }
                         } else {
-                            _ = try? await Task.sleep(for: .seconds(seconds))
+                            _ = try? await Task.sleep(for: .seconds(seconds), tolerance: .seconds(1))
                         }
                     }
                     healthDelay = delay
@@ -452,9 +590,10 @@ final class Engine: ObservableObject, Identifiable {
                 }
                 checkImmediately = false
                 guard !Task.isCancelled, process?.isRunning == true else { break }
-                if isSleeping || wakeGraceUntil != nil { continue }
+                if isSleeping || pendingWake { continue }
                 if kind == .zapret && forceNextProfile {
                     forceNextProfile = false
+                    manualSwitch = true
                     if let profile = currentProfile,
                        let index = ProxyProfile.zapret.firstIndex(where: { $0.arguments == profile.arguments }) {
                         nextProfile = (index + 1) % ProxyProfile.zapret.count
@@ -462,49 +601,97 @@ final class Engine: ObservableObject, Identifiable {
                     record(L10n.text("Switching to the next profile…", "Переключение на следующий профиль…"))
                     break
                 }
-                let hasNetwork = await Task.detached(priority: .utility) {
-                    !SystemSOCKS.primaryNetworkServiceIDs().isEmpty
-                }.value
-                guard !Task.isCancelled, process?.isRunning == true else { break }
-                if !hasNetwork {
-                    // Keep the local listener alive while macOS has no active network interface.
+                guard !SystemSOCKS.primaryNetworkServiceIDs().isEmpty else {
+                    pendingWake = true
                     continue
                 }
-                if kind == .zapret, let number = Int(port),
-                   routeSession == nil || (!SystemSOCKS.isActive(port: number) && !SystemSOCKS.isConfiguredInPreferences(port: number)) {
+                if kind == .zapret {
+                    updateVPNState(SystemSOCKS.isVPNPrimary())
+                    if vpnActive { continue }
+                    if !SystemSOCKS.isActive(port: Int(port) ?? 0) {
+                        systemRouteReady = false
+                        await waitForNetwork(requireRoute: true, monitoring: listener)
+                        guard process === listener, listener.isRunning else { break }
+                        if Task.isCancelled || isSleeping || pendingWake { continue }
+                    }
+                    systemRouteReady = routeSession != nil && SystemSOCKS.isActive(port: Int(port) ?? 0)
+                }
+                if kind == .zapret && !systemRouteReady {
                     record(L10n.text("System SOCKS5 route changed — reconnecting…", "Системный маршрут SOCKS5 изменился — переподключение…"))
                     break
                 }
                 let result = await check()
                 guard !Task.isCancelled, process?.isRunning == true,
                       kind != .zapret || routeSession != nil else { break }
-                if isSleeping || wakeGraceUntil != nil { continue }
+                if isSleeping || pendingWake { continue }
+                guard !SystemSOCKS.primaryNetworkServiceIDs().isEmpty else {
+                    pendingWake = true
+                    continue
+                }
                 updateCheck(result)
                 if (result?.answered ?? 0) > 0 {
                     misses = 0
                 } else {
-                    misses = min(misses + 1, 2)
-                    if kind == .zapret && misses == 2 {
-                        if let profile = currentProfile,
-                           let index = ProxyProfile.zapret.firstIndex(where: { $0.arguments == profile.arguments }) {
-                            nextProfile = (index + 1) % ProxyProfile.zapret.count
-                        }
+                    misses = min(misses + 1, 4)
+                    guard misses >= 2, let number = UInt16(port) else { continue }
+                    let socks = kind == .zapret
+                    let listening = await Task.detached(priority: .utility) {
+                        if Self.listening(number, socks: socks) { return true }
+                        try? await Task.sleep(for: .milliseconds(250))
+                        return Self.listening(number, socks: socks)
+                    }.value
+                    guard !Task.isCancelled, process?.isRunning == true else { break }
+                    if pendingWake || isSleeping { continue }
+                    if !listening {
+                        record(L10n.text("Local proxy stopped responding", "Локальный прокси не отвечает"))
                         break
                     }
                 }
             }
             if kind == .zapret {
-                if !(await restoreSystemRoute(allowInteraction: allowRestoreInteraction)) {
+                let interactive = allowRestoreInteraction
+                var restored = await restoreSystemRoute(allowInteraction: interactive)
+                if !restored && !interactive && allowRestoreInteraction && SystemSOCKS.hasBackup {
+                    // Stop was clicked while the background restore was in flight.
+                    restored = await restoreSystemRoute(allowInteraction: true)
+                }
+                if !restored {
+                    if canKeepMonitoring {
+                        pendingWake = true
+                        record(L10n.text("Permission required to change profile, keeping the current one",
+                                         "Для смены профиля нужно разрешение. Оставляем текущий профиль"))
+                        continue
+                    }
                     let portNum = Int(port) ?? 0
                     keepListenerForRestore = SystemSOCKS.isActive(port: portNum)
-                        || SystemSOCKS.isConfiguredInPreferences(port: portNum)
+                        || SystemSOCKS.isConfiguredInPreferences(port: portNum, services: routedServices)
                         || SystemSOCKS.hasBackup
                     return
                 }
             }
             await releasePort()
-            if !Task.isCancelled { try? await Task.sleep(for: .seconds(1)) }
+            guard !Task.isCancelled else { return }
+            if manualSwitch {
+                recovery = RecoveryBudget()
+                continue
+            }
+            // Never delay cleanup of a system route or leave a stale route
+            // pointing to a listener while waiting for the next attempt.
+            guard let delay = recovery.nextDelay(stableFor: started.duration(to: .now)) else {
+                set(.failed(L10n.text("Repeated failures. Check diagnostics before restarting.",
+                                      "Повторные сбои. Проверь диагностику перед запуском.")))
+                return
+            }
+            await pauseBeforeRetry(seconds: delay, reason: L10n.text("Lost connection", "Соединение прервано"))
         }
+    }
+
+    private func pauseBeforeRetry(seconds: Int, reason: String) async {
+        set(.failed(reason + L10n.text(" · retrying in \(seconds)s", " · повтор через \(seconds) с")))
+        let delay = Task<Void, Never> { try? await Task.sleep(for: .seconds(seconds), tolerance: .seconds(1)) }
+        healthDelay = delay
+        await delay.value
+        healthDelay = nil
     }
 
     private func launch(_ profile: ProxyProfile) async -> Bool {
@@ -513,36 +700,49 @@ final class Engine: ObservableObject, Identifiable {
         return await waitForListener()
     }
 
-    private func selectZapret(startingAt firstIndex: Int) async -> Bool {
+    private func selectZapret(startingAt firstIndex: Int, sweep: Bool) async -> Bool {
         selecting = true
         defer { selecting = false }
 
+        let generation = networkGeneration
         var best: (profile: ProxyProfile, answered: Int)?
-        for index in ProxyProfile.zapret.indices {
-            guard !Task.isCancelled else { return false }
+        let count = sweep ? ProxyProfile.zapret.count : 1
+        for index in 0..<count {
+            guard !Task.isCancelled, !isSleeping, generation == networkGeneration else { return false }
             let profile = ProxyProfile.zapret[(firstIndex + index) % ProxyProfile.zapret.count]
-            checkDetail = L10n.text("Check \(index + 1) of \(ProxyProfile.zapret.count)", "Проверка \(index + 1) из \(ProxyProfile.zapret.count)")
-            if await launch(profile) {
-                let result = await check()
-                guard !Task.isCancelled else { return false }
-                updateCheck(result)
-                if process?.isRunning == true {
-                    if result?.passed == true { return true }
-                    if let result, result.answered > (best?.answered ?? 0) {
-                        best = (profile, result.answered)
-                    }
+            checkDetail = L10n.text("Check \(index + 1) of \(count)", "Проверка \(index + 1) из \(count)")
+            currentProfile = profile
+            startProcess(profile)
+            // A missing binary or occupied port affects all candidates. A process
+            // that started but rejected a particular profile can still fall back.
+            guard process != nil else { return false }
+            guard await waitForListener() else {
+                await releasePort()
+                continue
+            }
+            let result = await check()
+            guard !Task.isCancelled, !isSleeping, generation == networkGeneration else { return false }
+            updateCheck(result)
+            if process?.isRunning == true {
+                if result?.passed == true { return true }
+                // Keep the last listener when it already is the best candidate.
+                if let result, result.answered > 0, index == count - 1,
+                   result.answered >= (best?.answered ?? 0) { return true }
+                if let result, result.answered > (best?.answered ?? 0) {
+                    best = (profile, result.answered)
                 }
             }
             await releasePort()
         }
 
-        guard !Task.isCancelled else { return false }
+        guard !Task.isCancelled, !isSleeping, generation == networkGeneration else { return false }
         guard let best else {
             set(.failed(L10n.text("No profile passed a connectivity check", "Ни один профиль не прошёл проверку связи")))
             return false
         }
         guard await launch(best.profile), let fresh = await check(),
-              !Task.isCancelled, process?.isRunning == true else { return false }
+              !Task.isCancelled, !isSleeping, generation == networkGeneration,
+              process?.isRunning == true else { return false }
         updateCheck(fresh)
         guard fresh.answered > 0 else {
             set(.failed(L10n.text("The selected profile failed its verification", "Выбранный профиль не прошёл повторную проверку")))
@@ -554,8 +754,8 @@ final class Engine: ObservableObject, Identifiable {
     private func updateCheck(_ result: ProxyCheck.Result?) {
         guard let result else { return }
         let previous = checkDetail
-        checkDetail = result.detail
-        checkResult = result
+        if previous != result.detail { checkDetail = result.detail }
+        if checkResult != result { checkResult = result }
         if previous != checkDetail || selecting { record("\(route): \(result.detail)") }
     }
 
@@ -647,7 +847,12 @@ final class Engine: ObservableObject, Identifiable {
         var problem: String?
         do { try await NetworkAccess.restore(ports: ownedPorts, allowInteraction: allowInteraction) }
         catch {
-            if error is SystemSOCKS.AuthorizationRequired { needsNetworkAuthorization = true }
+            if error is SystemSOCKS.AuthorizationRequired {
+                needsNetworkAuthorization = true
+                // No change can propagate while macOS is waiting for authorization.
+                set(.failed(error.localizedDescription))
+                return false
+            }
             problem = error.localizedDescription
         }
 
@@ -661,7 +866,10 @@ final class Engine: ObservableObject, Identifiable {
             await Task { try? await Task.sleep(for: .milliseconds(500)) }.value
         }
         let released = await NetworkAccess.waitForRouteRelease(
-            active: { SystemSOCKS.isActive(port: number) },
+            active: {
+                SystemSOCKS.isActive(port: number)
+                    || (!self.routedServices.isEmpty && SystemSOCKS.isConfiguredInPreferences(port: number, services: self.routedServices))
+            },
             listenerRunning: { allowInteraction || self.process?.isRunning == true },
             onPending: {
                 self.record(L10n.text("Waiting for macOS to restore the network route…",
@@ -683,12 +891,14 @@ final class Engine: ObservableObject, Identifiable {
         approvalTask?.cancel()
         waitingForApproval = false
         supervisor?.cancel()
+        forceNextProfile = false
+        networkWait?.cancel()
         healthDelay?.cancel()
         requested = false
         let portNum = Int(port) ?? 0
-        let routePresent = SystemSOCKS.isActive(port: portNum)
-            || SystemSOCKS.isConfiguredInPreferences(port: portNum)
-            || SystemSOCKS.hasBackup
+        let routePresent = kind == .zapret && (SystemSOCKS.isActive(port: portNum)
+            || SystemSOCKS.isConfiguredInPreferences(port: portNum, services: routedServices)
+            || SystemSOCKS.hasBackup)
         if process == nil {
             set(.off)
         } else if kind == .zapret && supervisor != nil {
@@ -705,7 +915,7 @@ final class Engine: ObservableObject, Identifiable {
             return
         }
         if !Self.isPortAvailable(number) {
-            if kind == .zapret, let fallback = resolveAvailableZapretPort(avoiding: number) {
+            if kind == .zapret, !SystemSOCKS.hasBackup, let fallback = resolveAvailableZapretPort(avoiding: number) {
                 record(L10n.text("Port \(number) is busy — switched to \(fallback)",
                                  "Порт \(number) занят — переключено на \(fallback)"))
                 port = String(fallback)
@@ -782,6 +992,7 @@ final class Engine: ObservableObject, Identifiable {
         try? control?.fileHandleForWriting.close()
         control = nil
         process = nil
+        networkWait?.cancel()
         systemRouteReady = false
         healthDelay?.cancel()
         secret = nil
@@ -792,6 +1003,7 @@ final class Engine: ObservableObject, Identifiable {
     }
 
     private func set(_ state: State) {
+        guard self.state != state else { return }
         self.state = state
         record(state.label)
     }
