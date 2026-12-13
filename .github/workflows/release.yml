@@ -183,3 +183,22 @@ jobs:
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body | \
             python3 -c 'import json,pathlib,sys; assert json.load(sys.stdin)["body"].encode() == pathlib.Path("notes.md").read_bytes()'
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+  retire-0614:
+    if: github.repository == 'Yonswi/kontur' && github.event.head_commit.message == 'Retire Kontur 0.6.14 release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Verify published replacement and retire only release 479896304
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/releases/latest" | jq -e '
+            .tag_name == "v0.6.15" and .id == 480621421 and
+            any(.assets[]; .name == "Kontur-0.6.15.dmg" and .digest == "sha256:14db9573af68656ac9bc71b69d017527c5194bed992c50ccd976b4e92c3cb0fd")' >/dev/null
+          test "$(gh api "$repo/git/ref/tags/v0.6.15" --jq .object.sha)" = f8f20c4784a3317eb80bded8021e40112200cc8f
+          test "$(gh api "$repo/releases/479896304" --jq .tag_name)" = v0.6.14
+          gh api --method DELETE "$repo/releases/479896304"
