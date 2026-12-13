@@ -74,10 +74,12 @@ mkdir -p "$helpers" "$daemons"
 swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
     Sources/L10n.swift Sources/AppInstallation.swift Sources/UpdateFeed.swift Sources/UpdateProcess.swift \
     Scripts/update-installer.swift -o "$helpers/KonturUpdater"
+/usr/bin/strip -Sx "$helpers/KonturUpdater"
 codesign --force --options runtime --sign - "$helpers/KonturUpdater"
 swiftc -swift-version 6 -O -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \
     NetworkHelper/Protocol.swift NetworkHelper/Daemon.swift Sources/L10n.swift Sources/SystemSOCKS.swift \
     -o "$helpers/KonturNetworkDaemon"
+/usr/bin/strip -Sx "$helpers/KonturNetworkDaemon"
 codesign --force --options runtime --sign - "$helpers/KonturNetworkDaemon"
 daemon_sha256="$(shasum -a 256 "$helpers/KonturNetworkDaemon" | awk '{print $1}')"
 [[ "$daemon_sha256" =~ ^[0-9a-f]{64}$ ]]
@@ -96,8 +98,11 @@ plutil -lint "$daemons/local.kontur.network.plist"
 "$exe/EngineRunner" "$res/TG" --help > "$work/tg-help.txt" 2>&1
 grep -q 'MTProto' "$work/tg-help.txt"
 "$res/tpws" --socks --bind-addr=127.0.0.1 --port=10808 --split-pos=2 --dry-run
+/usr/bin/strip -Sx "$res/tpws"
 codesign --force --options runtime --sign - "$res/tpws"
+/usr/bin/strip -Sx "$exe/EngineRunner"
 codesign --force --options runtime --sign - "$exe/EngineRunner"
+/usr/bin/strip -Sx "$exe/Kontur"
 codesign --force --options runtime --sign - "$stage"
 codesign --verify --deep --strict "$stage"
 swiftc -swift-version 6 -target arm64-apple-macosx13.0 -module-cache-path "$work/swift-cache" \

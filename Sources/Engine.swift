@@ -47,7 +47,6 @@ final class Engine: ObservableObject, Identifiable {
         case zapret, telegram
         var name: String { self == .zapret ? "Zapret" : "TG WS Proxy" }
         var icon: String { self == .zapret ? "network" : "paperplane" }
-        var protocolName: String { self == .zapret ? "SOCKS5" : "MTProto" }
         var defaultPort: Int { self == .zapret ? 10880 : 11443 }
     }
 
@@ -146,7 +145,6 @@ final class Engine: ObservableObject, Identifiable {
 
     var busy: Bool { process != nil || supervisor != nil || approvalTask != nil || restoringNetwork }
     var runningPID: pid_t? { process?.isRunning == true ? process?.processIdentifier : nil }
-    var needsAttention: Bool { issueSignature != nil }
     var issueSignature: String? {
         if waitingForApproval { return "\(id):approval" }
         if needsInstallation { return "\(id):install" }
@@ -614,7 +612,8 @@ final class Engine: ObservableObject, Identifiable {
                         guard process === listener, listener.isRunning else { break }
                         if Task.isCancelled || isSleeping || pendingWake { continue }
                     }
-                    systemRouteReady = routeSession != nil && SystemSOCKS.isActive(port: Int(port) ?? 0)
+                    let routeReady = routeSession != nil && SystemSOCKS.isActive(port: Int(port) ?? 0)
+                    if systemRouteReady != routeReady { systemRouteReady = routeReady }
                 }
                 if kind == .zapret && !systemRouteReady {
                     record(L10n.text("System SOCKS5 route changed — reconnecting…", "Системный маршрут SOCKS5 изменился — переподключение…"))
@@ -1009,8 +1008,12 @@ final class Engine: ObservableObject, Identifiable {
     }
 
     private func record(_ message: String) {
-        journal.append("\(Date().formatted(date: .omitted, time: .standard)) · \(message)")
-        if journal.count > 150 { journal.removeFirst() }
+        let entry = "\(Date().formatted(date: .omitted, time: .standard)) · \(message)"
+        if journal.count == 150 {
+            journal = journal.suffix(149) + [entry]
+        } else {
+            journal.append(entry)
+        }
     }
 
     nonisolated private static func address(_ port: UInt16) -> sockaddr_in {

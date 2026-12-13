@@ -4,6 +4,13 @@
 
 ## English
 
+### 0.6.15
+
+- Reduced disk usage by compacting the bundled Python library and stripping local symbols. Precompiled modules speed up Telegram startup.
+- The menu loads on demand. Idle diagnostics skip unchanged states.
+
+- Separated the system routing job from the legacy registration. Repair checks whether launchd has loaded it. Failed migrations restore the previous files.
+
 ### 0.6.14
 
 - Metro shows Zapret and Telegram on independent lines with service checks at each stop.
@@ -92,6 +99,13 @@
 ---
 
 ## Русский
+
+### 0.6.15
+
+- Уменьшили размер приложения и ускорили запуск прокси Telegram. Стандартную библиотеку Python упаковали в архив и заранее скомпилировали модули.
+- Интерфейс меню загружается при первом открытии. Фоновая диагностика пропускает повторные события с тем же состоянием.
+
+- Сетевая служба получила отдельное имя в launchd. «Починка» проверяет её загрузку. При ошибке переноса установщик восстанавливает прежние файлы.
 
 ### 0.6.14
 

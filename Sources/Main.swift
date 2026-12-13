@@ -16,7 +16,11 @@ final class SettingsRouter: ObservableObject {
 final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let popover = NSPopover()
-    private let hosting = NSHostingController(rootView: AnyView(EmptyView()))
+    private lazy var hosting: NSHostingController<AnyView> = {
+        let controller = NSHostingController(rootView: AnyView(EmptyView()))
+        controller.sizingOptions = [.preferredContentSize]
+        return controller
+    }()
     private var localClickMonitor: Any?
     private var globalClickMonitor: Any?
     private var spaceObserver: NSObjectProtocol?
@@ -75,7 +79,6 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             NSApp.terminate(nil)
             return
         }
-        NSApp.applicationIconImage = KonturLogo.appIcon(size: 256)
         status.button?.image = KonturLogo.menuBarIcon()
         status.button?.toolTip = "Kontur"
         status.button?.target = self
@@ -86,8 +89,6 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
         popover.animates = false
         if #available(macOS 14.0, *) { popover.hasFullSizeContent = true }
-        hosting.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = hosting
         _ = repair
 
         let workspaceCenter = NSWorkspace.shared.notificationCenter
@@ -235,6 +236,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func showPopover(_ content: AnyView) {
         guard let button = status.button else { return }
         hosting.rootView = AnyView(content.background { PopoverMenuBackdrop().ignoresSafeArea() })
+        if popover.contentViewController == nil { popover.contentViewController = hosting }
         hosting.view.layoutSubtreeIfNeeded()
         popover.contentSize = hosting.view.fittingSize
         if !popover.isShown {

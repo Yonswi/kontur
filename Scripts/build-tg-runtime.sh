@@ -45,24 +45,14 @@ if [[ -n "${KONTUR_TG_WHEEL_TREE:-}" ]]; then
     wheels="$KONTUR_TG_WHEEL_TREE"
 else
     wheels="$work/wheels"
-    # Resolve for the shipped ABI without asking uv to inspect the stripped runtime.
-    UV_CACHE_DIR="$work/cache" uv --no-config pip install --python /usr/bin/python3 \
-        --python-version 3.12 --python-platform aarch64-apple-darwin --target "$wheels" \
-        --default-index https://pypi.org/simple --no-deps --only-binary :all: --require-hashes \
-        -r Scripts/tg-requirements.txt
+    # Resolve for the shipped interpreter, independent of the host Python ABI.
+    python3 -m pip --isolated install --disable-pip-version-check --no-compile \
+        --index-url https://pypi.org/simple --target "$wheels" --no-deps --only-binary=:all: \
+        --platform macosx_11_0_arm64 --implementation cp --python-version 3.12 \
+        --abi cp312 --abi abi3 --require-hashes -r Scripts/tg-requirements.txt
 fi
 copy_verified Vendor/tg-wheel-content.sha256 "$wheels" "$stage/Modules"
-if [[ -n "${KONTUR_TG_WHEEL_TREE:-}" && ! -f "$wheels/cryptography-51.0.1.dist-info/METADATA" ]]; then
-    # The release cache supplies only the unchanged wheels.
-    wheel_name=cryptography-51.0.1-cp311-abi3-macosx_11_0_arm64.whl
-    wheel_url="https://files.pythonhosted.org/packages/49/7f/8e4e67c45d820ac683a7c99e0542f2f2a30cc7431f1233bda41669edbd29/$wheel_name"
-    wheel_sha256="$(sed -n 's/^cryptography==51\.0\.1 --hash=sha256://p' Scripts/tg-requirements.txt)"
-    [[ "$wheel_sha256" =~ ^[0-9a-f]{64}$ ]]
-    download_verified "$wheel_url" "$work/$wheel_name" "$wheel_sha256"
-    copy_verified "$wheel_manifest" "$work/$wheel_name" "$stage/Modules" --wheel
-else
-    copy_verified "$wheel_manifest" "$wheels" "$stage/Modules"
-fi
+copy_verified "$wheel_manifest" "$wheels" "$stage/Modules"
 "$python" -I -S -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from cryptography.hazmat.backends.openssl.backend import backend; version = backend.openssl_version_text(); assert version.split()[1] == "4.1.1", version; print(version)' "$stage/Modules"
 copy_verified Vendor/tg-ws-proxy-$tg_version.sha256 Vendor/tg-ws-proxy-$tg_version "$stage/Modules"
 patch -d "$stage/Modules" -p1 < Scripts/tg-security.patch
@@ -74,6 +64,8 @@ done
 cp Vendor/tg-runtime-notices/*.txt "$stage/Notices/"
 cp "$stage/Python/lib/python3.12/LICENSE.txt" "$stage/Notices/CPython.txt"
 cp Scripts/tg-bootstrap.py "$stage/Resources/bootstrap.py"
+"$python" -I -S -B Scripts/compact-tg-runtime.py "$stage"
+"$python" -I -S -B -c 'import ssl; assert ssl.OPENSSL_VERSION.split()[1] == "3.5.10"'
 help_out="$("$python" -I -S -B "$stage/Resources/bootstrap.py" "$stage" --help 2>&1)"
 grep -q MTProto <<< "$help_out"
 mv "$stage" "$output"

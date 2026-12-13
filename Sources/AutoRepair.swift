@@ -841,7 +841,7 @@ enum RepairSystemInspector {
     ]
 
     nonisolated static func networkServiceLoaded() async -> Bool {
-        let result = await runProcess("/bin/launchctl", arguments: ["print", "system/" + konturNetworkServiceName],
+        let result = await runProcess("/bin/launchctl", arguments: ["print", "system/" + NetworkAccess.daemonLabel],
                                       timeout: .seconds(2))
         return result?.status == 0
     }
@@ -1328,6 +1328,11 @@ final class RepairCoordinator: ObservableObject {
     }
 
     private func scheduleQuickEvaluation() {
+        if !quickCheckPending && quickCheckTask == nil {
+            let signature = quickSignature
+            let shouldClear = signature == nil && (hasActiveProblem || dismissedSignature != nil || quickProposal != nil)
+            guard signature != lastEvaluatedSignature || shouldClear else { return }
+        }
         quickCheckPending = true
         guard !scanning, !repairing, quickCheckTask == nil else { return }
         quickCheckTask = Task { [weak self] in
@@ -1442,6 +1447,17 @@ final class RepairCoordinator: ObservableObject {
             }
             if case .openInstaller = action {
                 let id = beginStep(titleForAction(action))
+                if NetworkAccess.isInstalled, NetworkAccess.isHelperInstalledForCurrentBuild,
+                   !NetworkAccess.prefersDirectMode, !(await RepairSystemInspector.networkServiceLoaded()) {
+                    do {
+                        try await NetworkAccess.installPrivilegedHelper()
+                    } catch {
+                        finishStep(id, status: .failed, detail: error.localizedDescription)
+                        outcome = .stillBlocked(error.localizedDescription)
+                        return
+                    }
+                }
+                guard !Task.isCancelled else { return }
                 openInstaller()
                 finishStep(id, status: .succeeded, detail: L10n.text("Finish Kontur setup to continue", "Заверши настройку Kontur, чтобы продолжить"))
                 hadInteractiveHandoff = true

@@ -16,7 +16,9 @@ enum NetworkAccess {
 
     static let installationURL = URL(fileURLWithPath: "/Applications/Kontur.app")
     static let installedDaemonURL = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/local.kontur.network")
-    static let installedPlistURL = URL(fileURLWithPath: "/Library/LaunchDaemons/local.kontur.network.plist")
+    // Keep launchd registration separate from the retired SMAppService and the stable XPC endpoint.
+    nonisolated static let daemonLabel = "local.kontur.routing"
+    static let installedPlistURL = URL(fileURLWithPath: "/Library/LaunchDaemons/\(daemonLabel).plist")
     static var isInstalled: Bool { isCanonical(bundle: Bundle.main.bundleURL) }
 
     static var expectedDaemonSHA256: String? {
@@ -60,6 +62,9 @@ enum NetworkAccess {
               FileManager.default.isExecutableFile(atPath: installedDaemonURL.path),
               let plistData = try? Data(contentsOf: installedPlistURL),
               let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+              plist["Label"] as? String == daemonLabel,
+              plist["RunAtLoad"] as? Bool == true,
+              plist["MachServices"] as? [String: Bool] == [konturNetworkServiceName: true],
               let args = plist["ProgramArguments"] as? [String],
               args == [installedDaemonURL.path, expectedCDHash],
               let installedData = try? Data(contentsOf: installedDaemonURL) else {
@@ -72,7 +77,6 @@ enum NetworkAccess {
     private(set) static var legacyRetirementError: String?
 
     static func retireLegacyService() async {
-        // The legacy and current services use the same launchd label.
         guard isInstalled, !isHelperInstalledForCurrentBuild else { return }
         if service.status == .enabled || service.status == .requiresApproval {
             do {
@@ -89,6 +93,31 @@ enum NetworkAccess {
         }
     }
 
+    static func daemonPlist(cdhash: String) -> String {
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+        \t<key>Label</key>
+        \t<string>\(daemonLabel)</string>
+        \t<key>MachServices</key>
+        \t<dict>
+        \t\t<key>local.kontur.network</key>
+        \t\t<true/>
+        \t</dict>
+        \t<key>ProgramArguments</key>
+        \t<array>
+        \t\t<string>\(installedDaemonURL.path)</string>
+        \t\t<string>\(cdhash)</string>
+        \t</array>
+        \t<key>RunAtLoad</key>
+        \t<true/>
+        </dict>
+        </plist>
+        """
+    }
+
     static func installPrivilegedHelper() async throws {
         guard isInstalled else {
             throw Failure(L10n.text("Move Kontur to Applications and open it from there", "Перемести Kontur в папку «Программы» и открой оттуда"))
@@ -101,28 +130,7 @@ enum NetworkAccess {
         let daemonSource = installationURL.appendingPathComponent("Contents/Helpers/KonturNetworkDaemon").path
         let daemonDest = installedDaemonURL.path
         let plistDest = installedPlistURL.path
-        let plistContent = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-        \t<key>Label</key>
-        \t<string>local.kontur.network</string>
-        \t<key>MachServices</key>
-        \t<dict>
-        \t\t<key>local.kontur.network</key>
-        \t\t<true/>
-        \t</dict>
-        \t<key>ProgramArguments</key>
-        \t<array>
-        \t\t<string>\(daemonDest)</string>
-        \t\t<string>\(cdhash)</string>
-        \t</array>
-        \t<key>RunAtLoad</key>
-        \t<true/>
-        </dict>
-        </plist>
-        """
+        let plistContent = daemonPlist(cdhash: cdhash)
 
         try await Task.detached(priority: .userInitiated) {
             let shell = """
@@ -138,15 +146,43 @@ enum NetworkAccess {
             [ "$actual_sha" = "\(expectedSHA)" ]
             /usr/bin/codesign --verify --strict "$tmp_daemon"
             /bin/chmod 755 "$tmp_daemon"
-            /bin/mv -f "$tmp_daemon" '\(daemonDest)'
             /bin/cat <<'KONTUR_PLIST' > "$tmp_plist"
             \(plistContent)
             KONTUR_PLIST
+            /usr/bin/plutil -lint "$tmp_plist" >/dev/null
             /usr/sbin/chown root:wheel "$tmp_plist"
             /bin/chmod 644 "$tmp_plist"
-            /bin/mv -f "$tmp_plist" '\(plistDest)'
-            /bin/launchctl bootout system/local.kontur.network 2>/dev/null || true
-            /bin/launchctl bootstrap system '\(plistDest)'
+            saved="$(/usr/bin/mktemp -d /Library/PrivilegedHelperTools/.kontur.backup.XXXXXX)"
+            daemon='\(daemonDest)'
+            plist='\(plistDest)'
+            legacy=/Library/LaunchDaemons/local.kontur.network.plist
+            [ ! -f "$daemon" ] || /bin/cp -p "$daemon" "$saved/daemon"
+            [ ! -f "$plist" ] || /bin/cp -p "$plist" "$saved/plist"
+            old_loaded=0
+            current_loaded=0
+            /bin/launchctl print system/local.kontur.network >/dev/null 2>&1 && old_loaded=1
+            /bin/launchctl print system/\(daemonLabel) >/dev/null 2>&1 && current_loaded=1
+            rollback() {
+                set +e
+                /bin/launchctl bootout system/\(daemonLabel) 2>/dev/null
+                if [ -f "$saved/daemon" ]; then /bin/mv -f "$saved/daemon" "$daemon"; else /bin/rm -f "$daemon"; fi
+                if [ -f "$saved/plist" ]; then /bin/mv -f "$saved/plist" "$plist"; else /bin/rm -f "$plist"; fi
+                [ "$old_loaded" = 0 ] || /bin/launchctl bootstrap system "$legacy"
+                [ "$current_loaded" = 0 ] || /bin/launchctl bootstrap system "$plist"
+                /bin/rm -f "$tmp_daemon" "$tmp_plist"
+                /bin/rmdir "$saved"
+            }
+            trap rollback EXIT
+            [ "$old_loaded" = 0 ] || /bin/launchctl bootout system/local.kontur.network
+            [ "$current_loaded" = 0 ] || /bin/launchctl bootout system/\(daemonLabel)
+            /bin/mv -f "$tmp_daemon" "$daemon"
+            /bin/mv -f "$tmp_plist" "$plist"
+            /bin/launchctl bootstrap system "$plist"
+            /bin/launchctl print system/\(daemonLabel) >/dev/null
+            /bin/rm -f "$legacy"
+            trap - EXIT
+            /bin/rm -f "$saved/daemon" "$saved/plist"
+            /bin/rmdir "$saved"
             """
             let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")
@@ -179,7 +215,8 @@ enum NetworkAccess {
         try await Task.detached(priority: .userInitiated) {
             let shell = [
                 "/bin/launchctl bootout system/local.kontur.network 2>/dev/null || true",
-                "/bin/rm -f '\(plistDest)' '\(daemonDest)'",
+                "/bin/launchctl bootout system/\(daemonLabel) 2>/dev/null || true",
+                "/bin/rm -f /Library/LaunchDaemons/local.kontur.network.plist '\(plistDest)' '\(daemonDest)'",
             ].joined(separator: " && ")
             let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")

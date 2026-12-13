@@ -1,12 +1,12 @@
-# Kontur 0.6.1 Release Status
+# Kontur release verification
 
 Kontur targets Apple Silicon (`arm64`) and macOS 13 or later. Local builds and source releases are signed ad hoc, which preserves integrity checks without supplying an Apple Developer ID or notarization ticket. See [PUBLISH.md](PUBLISH.md) before sharing a binary DMG on GitHub.
 
-## Verification Summary (0.6.1)
+## Verification summary
 
 During `Scripts/build.sh` and release verification, Kontur executes:
 
-1. **Swift 6 strict compilation** targeting `arm64-apple-macosx13.0` for Kontur, `KonturNetworkClient`, `KonturNetworkDaemon`, and all bundled tools.
+1. **Swift 6 strict compilation** targeting `arm64-apple-macosx13.0` for Kontur, `KonturUpdater`, `KonturNetworkDaemon`, and all bundled tools.
 2. **`test-tg-policy.py`**: TLS certificate hostname validation and strict no-HTTP-downgrade enforcement inside TG WS Proxy.
 3. **`test-network-approval`**: Helper protocol (`READY`/`RESTORED`), non-blocking transport leases, automatic daemon-to-Direct-Mode failover, route teardown grace timing, approval state machine, and `ProxySwitchButton` UI geometry invariants (`11 / 20 / 29`).
 4. **`test-routing-recovery`**: Network daemon lease ownership, crash/disconnect exponential backoff, and partial-apply recovery.
@@ -60,11 +60,12 @@ stores only a device-bound encrypted reference. The signing machine is
 required for future releases using this public key. GitHub only receives the
 public key and signatures.
 
-The release and candidate workflows download the pinned Python archive and
-cryptography wheel from their publishers. The unchanged wheels may be read
-from the checksum-verified 0.6.12 DMG. To reuse that cache locally, set
-`KONTUR_TG_WHEEL_TREE` to its `Contents/Resources/TG/Modules` directory.
-The build checks archive digests, individual files and both OpenSSL versions.
+Release and candidate builds fetch the pinned Python archive and wheels directly.
+Use Python 3.12 with pip for the build. Both wheel archives and the files selected
+for distribution are checked against SHA-256 manifests. For an offline build,
+point `KONTUR_TG_PYTHON_ROOT` and `KONTUR_TG_WHEEL_TREE` at verified, unmodified
+Python and wheel trees. Installed apps contain compacted binaries and cannot
+serve as that cache. The build checks both OpenSSL versions before packaging.
 
 The scheduled GitHub Actions workflow checks the upstream releases for Zapret
 and TG WS Proxy and runs the normal macOS build against newer candidates.

@@ -7,6 +7,15 @@ import ServiceManagement
     @MainActor static func main() async throws {
         precondition(!SystemSOCKS.authorizationFlags(allowInteraction: false).contains(.interactionAllowed))
         precondition(SystemSOCKS.authorizationFlags(allowInteraction: true).contains(.interactionAllowed))
+        let pin = String(repeating: "a", count: 40)
+        let data = Data(NetworkAccess.daemonPlist(cdhash: pin).utf8)
+        let config = try PropertyListSerialization.propertyList(from: data, format: nil) as! [String: Any]
+        precondition(NetworkAccess.daemonLabel != konturNetworkServiceName)
+        precondition(NetworkAccess.installedPlistURL.lastPathComponent == NetworkAccess.daemonLabel + ".plist")
+        precondition(config["Label"] as? String == NetworkAccess.daemonLabel)
+        precondition(config["MachServices"] as? [String: Bool] == [konturNetworkServiceName: true])
+        precondition(config["RunAtLoad"] as? Bool == true)
+        precondition(config["ProgramArguments"] as? [String] == [NetworkAccess.installedDaemonURL.path, pin])
         verifyHelperErrorLocalization()
         try await verifyDaemonFallbackToDirect()
         await verifyRouteReconciliation()
