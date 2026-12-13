@@ -61,7 +61,7 @@ if [[ -f "$payload/.VolumeIcon.icns" ]] && command -v SetFile >/dev/null; then
     hdiutil detach "$mountpoint" >/dev/null
     mounted=false
 fi
-hdiutil convert "$work/Kontur-hfs.dmg" -format UDZO -o "$work/Kontur.dmg"
+hdiutil convert "$work/Kontur-hfs.dmg" -format ULMO -o "$work/Kontur.dmg"
 hdiutil verify "$work/Kontur.dmg"
 hdiutil attach "$work/Kontur.dmg" -nobrowse -readonly -mountpoint "$mountpoint" >/dev/null
 mounted=true
