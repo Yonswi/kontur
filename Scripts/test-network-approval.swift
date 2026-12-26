@@ -16,6 +16,29 @@ import ServiceManagement
         precondition(config["MachServices"] as? [String: Bool] == [konturNetworkServiceName: true])
         precondition(config["RunAtLoad"] as? Bool == true)
         precondition(config["ProgramArguments"] as? [String] == [NetworkAccess.installedDaemonURL.path, pin])
+        let installScript = NetworkAccess.installHelperScript(
+            daemonSource: "/Applications/Kontur.app/Contents/Helpers/KonturNetworkDaemon",
+            daemonDest: NetworkAccess.installedDaemonURL.path,
+            plistDest: NetworkAccess.installedPlistURL.path,
+            expectedSHA: String(repeating: "b", count: 64),
+            plistContent: NetworkAccess.daemonPlist(cdhash: pin)
+        )
+        precondition(installScript.contains("/bin/cp -X "))
+        precondition(installScript.contains("/usr/bin/xattr -d com.apple.quarantine"))
+        precondition(installScript.contains("/bin/launchctl enable system/\(NetworkAccess.daemonLabel)"))
+        precondition(installScript.contains("/bin/launchctl bootout system/\(NetworkAccess.daemonLabel) 2>/dev/null || true"))
+        precondition(installScript.contains("[ ! -f \"$legacy\" ]"))
+        precondition(installScript.contains("/usr/bin/base64 -d"))
+        let syntaxCheck = Process()
+        syntaxCheck.executableURL = URL(fileURLWithPath: "/bin/sh")
+        syntaxCheck.arguments = ["-n", "-c", installScript]
+        try syntaxCheck.run()
+        syntaxCheck.waitUntilExit()
+        precondition(syntaxCheck.terminationStatus == 0)
+        NetworkAccess.markDaemonUnavailable()
+        precondition(NetworkAccess.daemonBrokenForBuild)
+        NetworkAccess.resetDaemonFallback()
+        precondition(!NetworkAccess.daemonBrokenForBuild)
         verifyHelperErrorLocalization()
         try await verifyDaemonFallbackToDirect()
         await verifyRouteReconciliation()

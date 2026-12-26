@@ -203,9 +203,15 @@ struct MetroDashboard: View {
         let on = line.enabled || engine.waitingForApproval
         let color = on ? tint : Color.secondary
         return Button {
-            engine.autostart = !on
-            if on { engine.stop(allowNetworkInteraction: true) }
-            else { engine.startFromMenu(openNetworkSettings: openNetworkSettings) }
+            if on {
+                engine.autostart = false
+                engine.stop(allowNetworkInteraction: true)
+            } else {
+                if engine.kind == .telegram || (NetworkAccess.isInstalled && !SystemSOCKS.isVPNPrimary()) {
+                    engine.autostart = true
+                }
+                engine.startFromMenu(openNetworkSettings: openNetworkSettings)
+            }
         } label: {
             HStack(spacing: 6) {
                 Text(engine.kind == .zapret ? "Z" : "T").font(.system(size: 12, weight: .bold, design: .monospaced))

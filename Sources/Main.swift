@@ -39,7 +39,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let self else { return }
             popover.performClose(nil)
             if NetworkAccess.isInstalled {
-                engines.first { $0.kind == .zapret }?.startFromMenu(approveService: true, openNetworkSettings: showNetworkGuide)
+                engines.first { $0.kind == .zapret }?.startFromMenu(
+                    approveService: true,
+                    retryHelper: !NetworkAccess.daemonBrokenForBuild,
+                    openNetworkSettings: showNetworkGuide
+                )
             } else {
                 showNetworkGuide()
             }
@@ -49,16 +53,18 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     )
     private var networkGuide: NSPanel?
+    private var startupTask: Task<Void, Never>?
     private var quitting = false
     private var launchInstalled: [String]?
     private var pendingUpdate: (directory: URL, resume: [String])?
-    private lazy var updates = UpdateController { [weak self] directory in
+    private lazy var updates = UpdateController { [weak self] directory, automatic in
         guard let self, !quitting, pendingUpdate == nil else { throw UpdateError.installationFailed }
         let active = engines.filter(\.requested)
-        let resume = active.map { $0.kind == .zapret ? Self.resumeZapret : Self.resumeTelegram }
+        var resume = active.map { $0.kind == .zapret ? Self.resumeZapret : Self.resumeTelegram }
+        if !automatic { resume.append(Self.interactiveUpdate) }
         quitting = true
         do {
-            try await stopEnginesForExit()
+            try await stopEnginesForExit(allowInteraction: !automatic)
         } catch {
             quitting = false
             for engine in active where !engine.busy && !engine.requested { engine.start() }
@@ -69,16 +75,29 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     private static let resumeZapret = "--setup-zapret"
     private static let resumeTelegram = "--resume-telegram"
+    private static let interactiveUpdate = "--interactive-update"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let arguments = ProcessInfo.processInfo.arguments
         let lockPath = FileManager.default.temporaryDirectory.appendingPathComponent("local.kontur.menubar.lock").path
         instanceLock = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard instanceLock >= 0, flock(instanceLock, LOCK_EX | LOCK_NB) == 0 else {
+        var locked = instanceLock >= 0 && flock(instanceLock, LOCK_EX | LOCK_NB) == 0
+        if !locked && instanceLock >= 0 && arguments.contains("--finish-update") {
+            for _ in 0..<25 {
+                usleep(100_000)
+                if flock(instanceLock, LOCK_EX | LOCK_NB) == 0 {
+                    locked = true
+                    break
+                }
+            }
+        }
+        guard locked else {
             if instanceLock >= 0 { close(instanceLock) }
             instanceLock = -1
             NSApp.terminate(nil)
             return
         }
+        finishUpdate(arguments)
         status.button?.image = KonturLogo.menuBarIcon()
         status.button?.toolTip = "Kontur"
         status.button?.target = self
@@ -108,40 +127,49 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
 
-        let arguments = ProcessInfo.processInfo.arguments
         let resumingUpdate = arguments.contains("--resume-update")
+        let interactiveUpdate = arguments.contains(Self.interactiveUpdate)
         let resumingSetup = NetworkAccess.isInstalled && arguments.contains(Self.resumeZapret)
-        Task { @MainActor in
+        startupTask = Task { @MainActor in
+            defer { startupTask = nil }
             await NetworkAccess.retireLegacyService()
+            guard !quitting else { return }
             var canStartZapret = true
             let zapretEngine = engines.first { $0.kind == .zapret }
-            do {
-                try await NetworkAccess.restore()
-            } catch {
-                if error is SystemSOCKS.AuthorizationRequired,
-                   case .valid(let savedService, let savedPort) = SystemSOCKS.backupStatus,
-                   SystemSOCKS.isConfiguredInPreferences(port: savedPort, services: [savedService]),
-                   let zapretEngine {
-                    if (!resumingUpdate && zapretEngine.autostart) || resumingSetup {
-                        // Adopt the already-configured SOCKS5 route so internet works immediately without Touch ID.
-                        zapretEngine.port = String(savedPort)
+            if zapretEngine?.busy != true && zapretEngine?.requested != true {
+                do {
+                    try await NetworkAccess.restore()
+                } catch {
+                    if error is SystemSOCKS.AuthorizationRequired,
+                       case .valid(let savedService, let savedPort) = SystemSOCKS.backupStatus,
+                       SystemSOCKS.isConfiguredInPreferences(port: savedPort, services: [savedService]),
+                       let zapretEngine {
+                        if (!resumingUpdate && zapretEngine.autostart) || resumingSetup {
+                            // Adopt the already-configured SOCKS5 route so internet works immediately without Touch ID.
+                            zapretEngine.port = String(savedPort)
+                        } else {
+                            do {
+                                try await NetworkAccess.restore(allowInteraction: true)
+                            } catch {
+                                canStartZapret = false
+                                if !zapretEngine.busy && !zapretEngine.requested {
+                                    zapretEngine.recordStartupRecoveryFailure(error)
+                                }
+                            }
+                        }
                     } else {
-                        do {
-                            try await NetworkAccess.restore(allowInteraction: true)
-                        } catch {
-                            canStartZapret = false
+                        canStartZapret = false
+                        if let zapretEngine, !zapretEngine.busy && !zapretEngine.requested {
                             zapretEngine.recordStartupRecoveryFailure(error)
                         }
                     }
-                } else {
-                    canStartZapret = false
-                    zapretEngine?.recordStartupRecoveryFailure(error)
                 }
             }
             guard !quitting else { return }
             for engine in engines {
+                if engine.busy || engine.requested { continue }
                 if engine.kind == .zapret && !canStartZapret { continue }
-                if engine.kind == .zapret && resumingSetup && !resumingUpdate {
+                if engine.kind == .zapret && resumingSetup && (!resumingUpdate || interactiveUpdate) {
                     engine.startFromMenu(openNetworkSettings: showNetworkGuide)
                     continue
                 }
@@ -150,7 +178,6 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     engine.start()
                 }
             }
-            finishUpdate(arguments)
             updates.startSchedule()
         }
     }
@@ -371,26 +398,28 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func showNetworkGuide() {
         let installed = NetworkAccess.isInstalled
-        if let networkGuide {
-            networkGuide.level = installed ? .floating : .normal
-            presentOnActiveSpace(networkGuide)
-            return
+        let window: NSPanel
+        if let existing = networkGuide {
+            window = existing
+            window.level = installed ? .floating : .normal
+        } else {
+            let panel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 430, height: 278),
+                styleMask: [.titled, .closable], backing: .buffered, defer: false
+            )
+            panel.title = L10n.text("Zapret Setup", "Настройка Zapret")
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            panel.level = installed ? .floating : .normal
+            networkGuide = panel
+            window = panel
         }
-        let window = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 430, height: 278),
-            styleMask: [.titled, .closable], backing: .buffered, defer: false
-        )
-        window.title = L10n.text("Zapret Setup", "Настройка Zapret")
-        window.isReleasedWhenClosed = false
-        window.hidesOnDeactivate = false
-        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        window.level = installed ? .floating : .normal
         let zapret = engines.first { $0.kind == .zapret }!
         window.contentViewController = NSHostingController(rootView: NetworkGuide(
             installed: installed, engine: zapret,
             install: { [weak self] in self?.installAndContinue() },
             done: { [weak window] in window?.close() }))
-        networkGuide = window
         presentOnActiveSpace(window)
     }
 
@@ -493,10 +522,17 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func stopEnginesForExit(allowInteraction: Bool = false) async throws {
+        if let startupTask {
+            startupTask.cancel()
+            await startupTask.value
+        }
         if let zapret = engines.first(where: { $0.kind == .zapret }),
            zapret.busy, !zapret.requested {
-            let routeRemains = SystemSOCKS.hasBackup
-                || (Int(zapret.port).map { SystemSOCKS.isActive(port: $0) || SystemSOCKS.isConfiguredInPreferences(port: $0) } ?? false)
+            let ownedPorts = Set([Int(zapret.port), zapret.lastRoutedPort].compactMap { $0 })
+            let services = zapret.activeRoutedServices
+            let routeRemains = SystemSOCKS.hasBackup || ownedPorts.contains {
+                SystemSOCKS.isActive(port: $0) || SystemSOCKS.isConfiguredInPreferences(port: $0, services: services)
+            }
             if routeRemains {
                 guard await zapret.restoreNetworkForRepair(waitForSupervisor: true, allowInteraction: allowInteraction) else {
                     throw AppInstallation.Failure(L10n.text("The system proxy route has not been restored.",
@@ -507,7 +543,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if SystemSOCKS.hasBackup && !engines.contains(where: { $0.kind == .zapret && $0.busy }) {
             let zapret = engines.first { $0.kind == .zapret }
             let ownedPorts = Set([zapret.flatMap { Int($0.port) }, zapret?.lastRoutedPort].compactMap { $0 })
-            try await NetworkAccess.restore(ports: ownedPorts, allowInteraction: allowInteraction)
+            let services = zapret?.activeRoutedServices ?? []
+            try await NetworkAccess.restore(ports: ownedPorts, services: services, allowInteraction: allowInteraction)
         }
         for engine in engines { engine.stop(allowNetworkInteraction: allowInteraction) }
         let deadline = ContinuousClock.now + .seconds(15)
@@ -632,8 +669,8 @@ private struct PulseRestoreSection: View {
     let action: @MainActor () -> Void
 
     var body: some View {
-        if SystemSOCKS.hasBackup && !zapret.requested {
-            PulseRestoreButton(disabled: zapret.busy, action: action)
+        if !zapret.requested && (SystemSOCKS.hasBackup || zapret.runningPID != nil) {
+            PulseRestoreButton(disabled: !zapret.canRestoreNetwork, action: action)
         }
     }
 }

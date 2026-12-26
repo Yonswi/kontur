@@ -19,12 +19,21 @@ struct UpdateInstaller {
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(20)
         while kill(parent, 0) == 0 && clock.now < deadline { Thread.sleep(forTimeInterval: 0.1) }
-        guard kill(parent, 0) != 0, errno == ESRCH else { return }
 
         do {
+            guard kill(parent, 0) != 0, errno == ESRCH else {
+                throw UpdateError.installationFailed
+            }
+            let expectedCDHash = try String(contentsOf: directory.appendingPathComponent("cdhash"), encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard expectedCDHash.count == 40,
+                  expectedCDHash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                throw UpdateError.invalidRelease
+            }
             let source = directory.appendingPathComponent("Kontur.app")
             let plan = try AppInstallation.plan(source: source, destination: destination)
             guard plan.action == .replace,
+                  plan.sourceCDHashHex == expectedCDHash,
                   let backup = try AppInstallation.install(source: source, destination: destination, plan: plan, keepBackup: true) else {
                 throw UpdateError.installationFailed
             }

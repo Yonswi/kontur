@@ -20,12 +20,18 @@ final class RoutingLease {
         self.pause = pause
     }
 
-    func acquire(_ id: UUID, port: Int) -> String? {
+    func acquire(_ id: UUID, port: Int, isCancelled: () -> Bool = { false }) -> String? {
         guard (1024...65535).contains(port) else { return "Недопустимый порт SOCKS5" }
         guard owner == nil else { return "Системный прокси уже управляется другой копией Контура" }
         do {
             if hasBackup() { try restore() }
+            guard !isCancelled() else { return "Network client disconnected" }
             try enable(port)
+            if isCancelled() {
+                try? restore()
+                recoverIfUnowned()
+                return "Network client disconnected"
+            }
             owner = id
             recovery?.task.cancel()
             recovery = nil
@@ -71,38 +77,67 @@ final class RoutingLease {
     }
 }
 
+private let routingWorkQueue = DispatchQueue(label: "local.kontur.network.work", qos: .userInitiated)
+
+private struct XPCReplyBox: @unchecked Sendable {
+    let call: (String?) -> Void
+}
+
 final class RoutingSession: NSObject, KonturNetworkService, @unchecked Sendable {
     private let id = UUID()
     private let lease: RoutingLease
-    @MainActor private var invalidated = false
+    private let lock = NSLock()
+    private var invalidated = false
 
     init(lease: RoutingLease) {
         self.lease = lease
     }
 
+    private var isInvalidated: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return invalidated
+    }
+
     func enable(_ port: Int, reply: @escaping (String?) -> Void) {
-        let problem: String? = DispatchQueue.main.sync {
-            guard !invalidated else { return "Network client disconnected" }
-            return lease.acquire(id, port: port)
+        let replyBox = XPCReplyBox(call: reply)
+        routingWorkQueue.async { [self] in
+            guard !isInvalidated else {
+                replyBox.call("Network client disconnected")
+                return
+            }
+            let problem: String? = DispatchQueue.main.sync {
+                guard !self.isInvalidated else { return "Network client disconnected" }
+                return lease.acquire(id, port: port, isCancelled: { self.isInvalidated })
+            }
+            replyBox.call(problem)
         }
-        reply(problem)
     }
 
     func restore(reply: @escaping (String?) -> Void) {
-        let problem: String? = DispatchQueue.main.sync {
-            do {
-                try lease.release(id)
-                return nil
-            } catch {
-                return error.localizedDescription
+        let replyBox = XPCReplyBox(call: reply)
+        routingWorkQueue.async { [self] in
+            let problem: String? = DispatchQueue.main.sync {
+                do {
+                    try lease.release(id)
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
             }
+            replyBox.call(problem)
         }
-        reply(problem)
     }
 
-    @MainActor func invalidate() {
+    func invalidate() {
+        lock.lock()
         invalidated = true
-        lease.disconnect(id)
+        lock.unlock()
+        routingWorkQueue.async { [self] in
+            DispatchQueue.main.sync {
+                lease.disconnect(id)
+            }
+        }
     }
 }
 
@@ -121,7 +156,7 @@ final class ListenerDelegate: NSObject, NSXPCListenerDelegate {
         connection.exportedInterface = NSXPCInterface(with: KonturNetworkService.self)
         connection.exportedObject = session
         connection.invalidationHandler = {
-            Task { @MainActor in session.invalidate() }
+            session.invalidate()
         }
         connection.resume()
         return true
@@ -134,19 +169,24 @@ final class ListenerDelegate: NSObject, NSXPCListenerDelegate {
         guard geteuid() == 0, CommandLine.arguments.count == 2 else { exit(77) }
         let hash = CommandLine.arguments[1]
         guard hash.count == 40, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { exit(78) }
-        let lease = RoutingLease()
+        let safeRestore: () throws -> Void = {
+            if SystemSOCKS.backupStatus == .corrupted {
+                try SystemSOCKS.forceResetStaleBackup()
+            } else {
+                try SystemSOCKS.restore()
+            }
+        }
+        let lease = RoutingLease(restore: safeRestore)
         lease.recoverIfUnowned()
 
         signal(SIGTERM, SIG_IGN)
-        let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: routingWorkQueue)
         termination.setEventHandler {
-            MainActor.assumeIsolated {
-                do {
-                    try SystemSOCKS.restore()
-                    exit(0)
-                } catch {
-                    exit(1)
-                }
+            do {
+                try safeRestore()
+                exit(0)
+            } catch {
+                exit(1)
             }
         }
         termination.resume()

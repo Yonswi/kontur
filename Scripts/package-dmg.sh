@@ -28,7 +28,7 @@ mountpoint="$work/mount"
 mounted=false
 cleanup() {
     if $mounted; then
-        hdiutil detach "$mountpoint" >/dev/null || return
+        hdiutil detach "$mountpoint" >/dev/null 2>&1 || hdiutil detach -force "$mountpoint" >/dev/null 2>&1 || return
     fi
     rm -rf "$work"
 }

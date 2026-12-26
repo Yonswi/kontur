@@ -70,8 +70,13 @@ private struct ZapretNetworkAccessSection: View {
             } else {
                 Button(L10n.text("Set up network service…", "Настроить сетевую службу…"), action: authorizeNetwork)
                     .disabled(!NetworkAccess.isInstalled || zapret.busy || login.networkBusy)
-                Text(L10n.text("The service manages the proxy in the background. macOS may request approval again after an update.", "Служба управляет прокси в фоне. После обновления macOS может снова запросить разрешение."))
-                    .metroSettingNote()
+                if !NetworkAccess.isInstalled {
+                    Text(L10n.text("Move Kontur.app to Applications and open it from there to enable the network service.", "Перемести Kontur.app в папку «Программы» и открой оттуда, чтобы подключить сетевую службу."))
+                        .metroSettingNote()
+                } else {
+                    Text(L10n.text("The service manages the proxy in the background. macOS may request approval again after an update.", "Служба управляет прокси в фоне. После обновления macOS может снова запросить разрешение."))
+                        .metroSettingNote()
+                }
             }
             if login.networkBusy { ProgressView().controlSize(.small) }
             if let error = login.networkError { Text(error).foregroundStyle(MetroPalette.alert) }

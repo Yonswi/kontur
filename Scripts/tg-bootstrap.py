@@ -14,16 +14,38 @@ sys.path.insert(0, str(root / "Modules"))
 
 
 def _read_secret_file() -> str | None:
-    key_path = Path.home() / "Library" / "Application Support" / "Kontur" / "telegram.key"
+    support_dir = Path.home() / "Library" / "Application Support" / "Kontur"
+    euid = os.geteuid()
     try:
-        fd = os.open(str(key_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        dir_fd = os.open(
+            str(support_dir),
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
     except OSError:
         return None
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+        dir_st = os.fstat(dir_fd)
+        if dir_st.st_uid != euid or (dir_st.st_mode & 0o077) != 0:
             return None
-        raw = os.read(fd, 65).decode("ascii", errors="strict").strip()
+        fd = os.open(
+            "telegram.key",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=dir_fd,
+        )
+    except OSError:
+        return None
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != euid
+            or st.st_nlink != 1
+            or (st.st_mode & 0o077) != 0
+        ):
+            return None
+        raw = os.read(fd, 65).decode("ascii", errors="strict").strip().lower()
     except (OSError, UnicodeDecodeError):
         return None
     finally:
@@ -34,8 +56,11 @@ def _read_secret_file() -> str | None:
 
 
 secret = os.environ.pop("MENUBAR_TG_SECRET", None)
-if not secret and "--secret" not in sys.argv and "--help" not in sys.argv and "-h" not in sys.argv:
+needs_secret = "--secret" not in sys.argv and "--help" not in sys.argv and "-h" not in sys.argv
+if not secret and needs_secret:
     secret = _read_secret_file()
+    if not secret:
+        sys.exit(2)
 
 if secret:
     # This changes Python's internal argument list only. The key never becomes argv at the OS level.

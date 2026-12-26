@@ -11,11 +11,16 @@ enum AppInstallation {
         let action: Action
         fileprivate let source: BundleIdentity
         fileprivate let destination: BundleIdentity?
+
+        var sourceCDHashHex: String {
+            source.hash.map { String(format: "%02x", $0) }.joined()
+        }
     }
 
     fileprivate struct BundleIdentity: Equatable, Sendable {
         let hash: Data
         let team: String?
+        let updatePublicKey: String?
         let build: Int
         let device: dev_t
         let inode: ino_t
@@ -31,7 +36,9 @@ enum AppInstallation {
         if installed.hash == incoming.hash {
             return Plan(action: .openInstalled, source: incoming, destination: installed)
         }
-        guard installed.build < incoming.build, installed.team == incoming.team else {
+        let matchingAuthority = installed.team == incoming.team
+            && (installed.team != nil || installed.updatePublicKey == incoming.updatePublicKey)
+        guard installed.build < incoming.build, matchingAuthority else {
             throw Failure(L10n.text("Applications contains a different build of Kontur. Open it from Finder or move it out of Applications first.", "В «Программах» другая сборка Kontur. Открой её из Finder или сначала убери её из «Программ»."))
         }
         return Plan(action: .replace, source: incoming, destination: installed)
@@ -55,6 +62,7 @@ enum AppInstallation {
         guard let staged = try identity(at: copy), staged.hash == expected.source.hash else {
             throw Failure(L10n.text("The copied app does not match the selected build.", "Скопированное приложение отличается от выбранной сборки."))
         }
+        clearQuarantine(at: copy)
         guard try plan(source: source, destination: destination) == expected else {
             throw Failure(L10n.text("The copy in Applications changed during installation.", "Копия в «Программах» изменилась во время установки."))
         }
@@ -97,6 +105,19 @@ enum AppInstallation {
         }
     }
 
+    static func clearQuarantine(at url: URL) {
+        let attr = "com.apple.quarantine"
+        _ = removexattr(url.path, attr, XATTR_NOFOLLOW)
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else { return }
+        for case let item as URL in enumerator {
+            _ = removexattr(item.path, attr, XATTR_NOFOLLOW)
+        }
+    }
+
     private static func identity(at url: URL) throws -> BundleIdentity? {
         var entry = stat()
         if lstat(url.path, &entry) != 0 {
@@ -126,6 +147,7 @@ enum AppInstallation {
             throw Failure(L10n.text("The app changed during verification.", "Приложение изменилось во время проверки."))
         }
         return BundleIdentity(hash: hash, team: signed[kSecCodeInfoTeamIdentifier as String] as? String,
+                              updatePublicKey: info["KonturUpdatePublicKey"] as? String,
                               build: build, device: entry.st_dev, inode: entry.st_ino)
     }
 

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 @main struct InstallationTests {
@@ -35,6 +36,21 @@ import Foundation
         precondition(updated.action == .openInstalled)
 
         try files.removeItem(at: destination)
+        let quarantinedSource = scratch.appendingPathComponent("Quarantined.app")
+        try files.copyItem(at: source, to: quarantinedSource)
+        let qval = Array("0081;675c1234;Safari;12345678-1234-1234-1234-1234567890AB".utf8)
+        precondition(setxattr(quarantinedSource.path, "com.apple.quarantine", qval, qval.count, 0, XATTR_NOFOLLOW) == 0)
+        let qPlan = try AppInstallation.plan(source: quarantinedSource, destination: destination)
+        try AppInstallation.install(source: quarantinedSource, destination: destination, plan: qPlan)
+        precondition(getxattr(destination.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) < 0)
+
+        try signPreview(destination, build: "1", publicKey: "DIFFERENT_KEY_VALUE")
+        do {
+            _ = try AppInstallation.plan(source: source, destination: destination)
+            preconditionFailure("Accepted an ad-hoc build with a different update public key")
+        } catch is AppInstallation.Failure {}
+
+        try files.removeItem(at: destination)
         let editableSource = scratch.appendingPathComponent("Source.app")
         try files.copyItem(at: source, to: editableSource)
         let approved = try AppInstallation.plan(source: editableSource, destination: destination)
@@ -60,10 +76,11 @@ import Foundation
         print("App installation: signed copy, re-open, atomic update, source/destination drift and collision checks passed")
     }
 
-    private static func signPreview(_ app: URL, build: String) throws {
+    private static func signPreview(_ app: URL, build: String, publicKey: String? = nil) throws {
         let metadata = app.appendingPathComponent("Contents/Info.plist")
         let old = NSMutableDictionary(contentsOf: metadata)!
         old["CFBundleVersion"] = build
+        if let publicKey { old["KonturUpdatePublicKey"] = publicKey }
         try old.write(to: metadata)
         let sign = Process()
         sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")

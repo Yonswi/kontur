@@ -316,7 +316,40 @@ struct AutoRepairTests {
         approvalStuck.usingDirectMode = false
         approvalStuck.zapret = EngineSnapshot(kind: .zapret, state: .off, waitingForApproval: true)
         let rApproval = RepairAnalyzer.analyze(approvalStuck)
-        precondition(rApproval.issues.contains { $0.id == "network-service-blocked" && $0.actions == [.openInstaller] })
+        precondition(rApproval.issues.contains { $0.id == "network-service-blocked" && $0.actions == [.installNetworkHelper, .restartEngine(engine: .zapret)] })
+
+        var installFailed = RepairSnapshot()
+        installFailed.daemonStatusBlocked = true
+        installFailed.usingDirectMode = false
+        installFailed.zapret = EngineSnapshot(kind: .zapret, state: .failed("Не удалось установить сетевую службу Kontur"))
+        let rInstallFailed = RepairAnalyzer.analyze(installFailed)
+        precondition(rInstallFailed.issues.contains { $0.id == "network-service-blocked" && $0.actions == [.installNetworkHelper, .restartEngine(engine: .zapret)] })
+
+        var authRequired = RepairSnapshot()
+        authRequired.daemonStatusBlocked = true
+        authRequired.usingDirectMode = false
+        authRequired.zapret = EngineSnapshot(kind: .zapret, state: .failed("Подтверди сетевой доступ для изменения системного прокси"))
+        let rAuthRequired = RepairAnalyzer.analyze(authRequired)
+        precondition(rAuthRequired.issues.contains { $0.id == "network-service-blocked" && $0.actions == [.installNetworkHelper, .restartEngine(engine: .zapret)] })
+
+        // Unrelated profile failure must NOT be masked by network-service-blocked
+        var profileFailed = RepairSnapshot()
+        profileFailed.daemonStatusBlocked = true
+        profileFailed.usingDirectMode = false
+        profileFailed.zapret = EngineSnapshot(kind: .zapret, state: .failed("Ни один профиль не прошёл проверку связи"))
+        let rProfileFailed = RepairAnalyzer.analyze(profileFailed)
+        precondition(!rProfileFailed.issues.contains { $0.id == "network-service-blocked" })
+        precondition(rProfileFailed.issues.contains { $0.id == "zapret-runtime-failed" })
+
+        // Direct mode running cleanly must NOT be flagged as network-service-blocked
+        var directRunning = RepairSnapshot()
+        directRunning.daemonStatusBlocked = true
+        directRunning.usingDirectMode = true
+        directRunning.zapretRouteActive = true
+        directRunning.zapret = EngineSnapshot(kind: .zapret, state: .running, requested: true, systemRouteReady: true,
+                                              checkPassed: true, checkAnswered: 3, checkExpected: 3, runningPID: 1001)
+        let rDirect = RepairAnalyzer.analyze(directRunning)
+        precondition(rDirect.isHealthy)
     }
 
     private static func verifyRuntimeDegradedAndPriority() {

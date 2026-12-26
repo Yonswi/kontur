@@ -22,6 +22,11 @@ enum NetworkAccess {
     static var isInstalled: Bool { isCanonical(bundle: Bundle.main.bundleURL) }
 
     static var expectedDaemonSHA256: String? {
+        if let embedded = EmbeddedNetworkDaemon.sha256,
+           embedded.count == 64,
+           embedded.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+            return embedded
+        }
         guard let raw = Bundle.main.object(forInfoDictionaryKey: "KonturNetworkDaemonSHA256") as? String,
               raw.count == 64,
               raw.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
@@ -47,6 +52,15 @@ enum NetworkAccess {
             return nil
         }
         return unique.map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func verifyCurrentBundleIntegrity() -> Bool {
+        var code: SecCode?
+        guard SecCodeCopySelf(SecCSFlags(), &code) == errSecSuccess, let code else { return false }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, SecCSFlags(), &staticCode) == errSecSuccess, let staticCode else { return false }
+        let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode)
+        return SecStaticCodeCheckValidity(staticCode, flags, nil) == errSecSuccess
     }
 
     static var hasPackagedService: Bool {
@@ -77,7 +91,7 @@ enum NetworkAccess {
     private(set) static var legacyRetirementError: String?
 
     static func retireLegacyService() async {
-        guard isInstalled, !isHelperInstalledForCurrentBuild else { return }
+        guard isInstalled else { return }
         if service.status == .enabled || service.status == .requiresApproval {
             do {
                 try await service.unregister()
@@ -118,6 +132,136 @@ enum NetworkAccess {
         """
     }
 
+    static func isHelperLoaded() async -> Bool {
+        await Task.detached(priority: .utility) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            proc.arguments = ["print", "system/" + daemonLabel]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                return proc.terminationStatus == 0
+            } catch {
+                return false
+            }
+        }.value
+    }
+
+    static func isHelperReadyForCurrentBuild() async -> Bool {
+        guard isHelperInstalledForCurrentBuild else { return false }
+        return await isHelperLoaded()
+    }
+
+    private static func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func installHelperScript(
+        daemonSource: String,
+        daemonDest: String,
+        plistDest: String,
+        expectedSHA: String,
+        plistContent: String
+    ) -> String {
+        let quotedSource = shellSingleQuote(daemonSource)
+        let quotedDest = shellSingleQuote(daemonDest)
+        let quotedPlist = shellSingleQuote(plistDest)
+        let plistBase64 = Data(plistContent.utf8).base64EncodedString()
+        return """
+        set -e
+        /bin/mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons
+        tmp_daemon="$(/usr/bin/mktemp /Library/PrivilegedHelperTools/.kontur.daemon.XXXXXX)"
+        tmp_plist="$(/usr/bin/mktemp /Library/LaunchDaemons/.kontur.plist.XXXXXX)"
+        saved=""
+        trap '/bin/rm -f "$tmp_daemon" "$tmp_plist"; [ -z "$saved" ] || /bin/rm -rf "$saved"' EXIT
+        /bin/cp -X \(quotedSource) "$tmp_daemon"
+        /usr/bin/xattr -d com.apple.quarantine "$tmp_daemon" 2>/dev/null || true
+        /usr/sbin/chown root:wheel "$tmp_daemon"
+        /bin/chmod 700 "$tmp_daemon"
+        actual_sha="$(/usr/bin/shasum -a 256 "$tmp_daemon" | /usr/bin/awk '{print $1}')"
+        [ "$actual_sha" = "\(expectedSHA)" ]
+        /usr/bin/codesign --verify --strict "$tmp_daemon"
+        /bin/chmod 755 "$tmp_daemon"
+        /usr/bin/printf '%s' '\(plistBase64)' | /usr/bin/base64 -d > "$tmp_plist"
+        /usr/bin/plutil -lint "$tmp_plist" >/dev/null
+        /usr/sbin/chown root:wheel "$tmp_plist"
+        /bin/chmod 644 "$tmp_plist"
+        saved="$(/usr/bin/mktemp -d /Library/PrivilegedHelperTools/.kontur.backup.XXXXXX)"
+        daemon=\(quotedDest)
+        plist=\(quotedPlist)
+        legacy=/Library/LaunchDaemons/local.kontur.network.plist
+        [ ! -f "$daemon" ] || /bin/cp -p "$daemon" "$saved/daemon"
+        [ ! -f "$plist" ] || /bin/cp -p "$plist" "$saved/plist"
+        old_loaded=0
+        current_loaded=0
+        /bin/launchctl print system/local.kontur.network >/dev/null 2>&1 && old_loaded=1
+        /bin/launchctl print system/\(daemonLabel) >/dev/null 2>&1 && current_loaded=1
+        rollback() {
+            set +e
+            /bin/launchctl bootout system/\(daemonLabel) 2>/dev/null
+            if [ -f "$saved/daemon" ]; then /bin/mv -f "$saved/daemon" "$daemon"; else /bin/rm -f "$daemon"; fi
+            if [ -f "$saved/plist" ]; then /bin/mv -f "$saved/plist" "$plist"; else /bin/rm -f "$plist"; fi
+            [ "$old_loaded" = 0 ] || [ ! -f "$legacy" ] || /bin/launchctl bootstrap system "$legacy"
+            [ "$current_loaded" = 0 ] || [ ! -f "$plist" ] || /bin/launchctl bootstrap system "$plist"
+            /bin/rm -f "$tmp_daemon" "$tmp_plist"
+            /bin/rm -rf "$saved"
+        }
+        trap rollback EXIT
+        [ "$old_loaded" = 0 ] || /bin/launchctl bootout system/local.kontur.network 2>/dev/null || true
+        [ "$current_loaded" = 0 ] || /bin/launchctl bootout system/\(daemonLabel) 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            /bin/launchctl print system/local.kontur.network >/dev/null 2>&1 || /bin/launchctl print system/\(daemonLabel) >/dev/null 2>&1 || break
+            /bin/sleep 0.2
+        done
+        /bin/mv -f "$tmp_daemon" "$daemon"
+        /bin/mv -f "$tmp_plist" "$plist"
+        /bin/launchctl enable system/\(daemonLabel) 2>/dev/null || true
+        /bin/launchctl bootstrap system "$plist"
+        /bin/launchctl print system/\(daemonLabel) >/dev/null
+        /bin/rm -f "$legacy"
+        trap - EXIT
+        /bin/rm -rf "$saved"
+        """
+    }
+
+    private nonisolated static func runAdminShell(_ shell: String, failureMessage: String) async throws {
+        let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "do shell script \"\(escaped)\" with administrator privileges"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", script]
+        let errPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = errPipe
+
+        try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try proc.run()
+                try? errPipe.fileHandleForWriting.close()
+                let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                try? errPipe.fileHandleForReading.close()
+                proc.waitUntilExit()
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                if proc.terminationStatus != 0 {
+                    if errText.contains("-128") || errText.lowercased().contains("cancel") {
+                        throw SystemSOCKS.Failure("Authorization was canceled", "Авторизация отменена")
+                    }
+                    let detail = errText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: "\n", with: " ")
+                    let suffix = detail.isEmpty ? "" : ": " + String(detail.prefix(180))
+                    throw Failure(failureMessage + suffix)
+                }
+            }.value
+        } onCancel: {
+            if proc.isRunning { proc.terminate() }
+        }
+    }
+
     static func installPrivilegedHelper() async throws {
         guard isInstalled else {
             throw Failure(L10n.text("Move Kontur to Applications and open it from there", "Перемести Kontur в папку «Программы» и открой оттуда"))
@@ -127,118 +271,43 @@ enum NetworkAccess {
               let expectedSHA = expectedDaemonSHA256 else {
             throw Failure(L10n.text("The bundled network helper is missing", "Встроенная сетевая служба отсутствует"))
         }
+        let validBundle = await Task.detached(priority: .userInitiated) {
+            verifyCurrentBundleIntegrity()
+        }.value
+        guard validBundle else {
+            throw Failure(L10n.text("Kontur’s signature could not be verified. Reinstall Kontur from a fresh download.", "Подпись Kontur не прошла проверку. Переустанови Kontur из свежей сборки."))
+        }
         let daemonSource = installationURL.appendingPathComponent("Contents/Helpers/KonturNetworkDaemon").path
         let daemonDest = installedDaemonURL.path
         let plistDest = installedPlistURL.path
         let plistContent = daemonPlist(cdhash: cdhash)
-
-        try await Task.detached(priority: .userInitiated) {
-            let shell = """
-            set -e
-            /bin/mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons
-            tmp_daemon="$(/usr/bin/mktemp /Library/PrivilegedHelperTools/.kontur.daemon.XXXXXX)"
-            tmp_plist="$(/usr/bin/mktemp /Library/LaunchDaemons/.kontur.plist.XXXXXX)"
-            trap '/bin/rm -f "$tmp_daemon" "$tmp_plist"' EXIT
-            /bin/cp '\(daemonSource)' "$tmp_daemon"
-            /usr/sbin/chown root:wheel "$tmp_daemon"
-            /bin/chmod 700 "$tmp_daemon"
-            actual_sha="$(/usr/bin/shasum -a 256 "$tmp_daemon" | /usr/bin/awk '{print $1}')"
-            [ "$actual_sha" = "\(expectedSHA)" ]
-            /usr/bin/codesign --verify --strict "$tmp_daemon"
-            /bin/chmod 755 "$tmp_daemon"
-            /bin/cat <<'KONTUR_PLIST' > "$tmp_plist"
-            \(plistContent)
-            KONTUR_PLIST
-            /usr/bin/plutil -lint "$tmp_plist" >/dev/null
-            /usr/sbin/chown root:wheel "$tmp_plist"
-            /bin/chmod 644 "$tmp_plist"
-            saved="$(/usr/bin/mktemp -d /Library/PrivilegedHelperTools/.kontur.backup.XXXXXX)"
-            daemon='\(daemonDest)'
-            plist='\(plistDest)'
-            legacy=/Library/LaunchDaemons/local.kontur.network.plist
-            [ ! -f "$daemon" ] || /bin/cp -p "$daemon" "$saved/daemon"
-            [ ! -f "$plist" ] || /bin/cp -p "$plist" "$saved/plist"
-            old_loaded=0
-            current_loaded=0
-            /bin/launchctl print system/local.kontur.network >/dev/null 2>&1 && old_loaded=1
-            /bin/launchctl print system/\(daemonLabel) >/dev/null 2>&1 && current_loaded=1
-            rollback() {
-                set +e
-                /bin/launchctl bootout system/\(daemonLabel) 2>/dev/null
-                if [ -f "$saved/daemon" ]; then /bin/mv -f "$saved/daemon" "$daemon"; else /bin/rm -f "$daemon"; fi
-                if [ -f "$saved/plist" ]; then /bin/mv -f "$saved/plist" "$plist"; else /bin/rm -f "$plist"; fi
-                [ "$old_loaded" = 0 ] || /bin/launchctl bootstrap system "$legacy"
-                [ "$current_loaded" = 0 ] || /bin/launchctl bootstrap system "$plist"
-                /bin/rm -f "$tmp_daemon" "$tmp_plist"
-                /bin/rmdir "$saved"
-            }
-            trap rollback EXIT
-            [ "$old_loaded" = 0 ] || /bin/launchctl bootout system/local.kontur.network
-            [ "$current_loaded" = 0 ] || /bin/launchctl bootout system/\(daemonLabel)
-            /bin/mv -f "$tmp_daemon" "$daemon"
-            /bin/mv -f "$tmp_plist" "$plist"
-            /bin/launchctl bootstrap system "$plist"
-            /bin/launchctl print system/\(daemonLabel) >/dev/null
-            /bin/rm -f "$legacy"
-            trap - EXIT
-            /bin/rm -f "$saved/daemon" "$saved/plist"
-            /bin/rmdir "$saved"
-            """
-            let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-            let script = "do shell script \"\(escaped)\" with administrator privileges"
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", script]
-            let errPipe = Pipe()
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = errPipe
-            try proc.run()
-            try? errPipe.fileHandleForWriting.close()
-            let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            try? errPipe.fileHandleForReading.close()
-            proc.waitUntilExit()
-            if proc.terminationStatus != 0 {
-                if errText.contains("-128") || errText.lowercased().contains("cancel") {
-                    throw SystemSOCKS.Failure("Authorization was canceled", "Авторизация отменена")
-                }
-                throw Failure(L10n.text("Could not install the Kontur network service", "Не удалось установить сетевую службу Kontur"))
-            }
-        }.value
-
+        let shell = installHelperScript(
+            daemonSource: daemonSource,
+            daemonDest: daemonDest,
+            plistDest: plistDest,
+            expectedSHA: expectedSHA,
+            plistContent: plistContent
+        )
+        try await runAdminShell(
+            shell,
+            failureMessage: L10n.text("Could not install the Kontur network service", "Не удалось установить сетевую службу Kontur")
+        )
         resetDaemonFallback()
     }
 
     static func uninstallPrivilegedHelper() async throws {
-        let daemonDest = installedDaemonURL.path
-        let plistDest = installedPlistURL.path
-        try await Task.detached(priority: .userInitiated) {
-            let shell = [
-                "/bin/launchctl bootout system/local.kontur.network 2>/dev/null || true",
-                "/bin/launchctl bootout system/\(daemonLabel) 2>/dev/null || true",
-                "/bin/rm -f /Library/LaunchDaemons/local.kontur.network.plist '\(plistDest)' '\(daemonDest)'",
-            ].joined(separator: " && ")
-            let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-            let script = "do shell script \"\(escaped)\" with administrator privileges"
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", script]
-            let errPipe = Pipe()
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = errPipe
-            try proc.run()
-            try? errPipe.fileHandleForWriting.close()
-            let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            try? errPipe.fileHandleForReading.close()
-            proc.waitUntilExit()
-            if proc.terminationStatus != 0 {
-                if errText.contains("-128") || errText.lowercased().contains("cancel") {
-                    throw SystemSOCKS.Failure("Authorization was canceled", "Авторизация отменена")
-                }
-                throw Failure(L10n.text("Could not remove the Kontur network service", "Не удалось удалить сетевую службу Kontur"))
-            }
-        }.value
+        let daemonDest = shellSingleQuote(installedDaemonURL.path)
+        let plistDest = shellSingleQuote(installedPlistURL.path)
+        let shell = [
+            "/bin/launchctl bootout system/local.kontur.network 2>/dev/null || true",
+            "/bin/launchctl bootout system/\(daemonLabel) 2>/dev/null || true",
+            "/bin/rm -rf /Library/LaunchDaemons/local.kontur.network.plist \(plistDest) \(daemonDest) /Library/Preferences/local.kontur.network.plist /Library/PrivilegedHelperTools/.kontur.backup.*",
+        ].joined(separator: " && ")
+        try await runAdminShell(
+            shell,
+            failureMessage: L10n.text("Could not remove the Kontur network service", "Не удалось удалить сетевую службу Kontur")
+        )
+        await retireLegacyService()
     }
 
     private(set) static var activeMode: RouteMode = .none
@@ -259,6 +328,10 @@ enum NetworkAccess {
 
     static var usingDirectMode: Bool {
         !isHelperInstalledForCurrentBuild || daemonBrokenForBuild || activeMode == .direct || UserDefaults.standard.bool(forKey: preferDirectKey)
+    }
+
+    static func markDaemonUnavailable() {
+        markDaemonBroken()
     }
 
     private static func markDaemonBroken() {
@@ -287,7 +360,12 @@ enum NetworkAccess {
         }
     }
 
-    static func enable(port: Int, allowInteraction: Bool = false, disconnected: @escaping @Sendable () -> Void) async throws {
+    static func enable(
+        port: Int,
+        allowInteraction: Bool = false,
+        allowHelperInstall: Bool = true,
+        disconnected: @escaping @Sendable () -> Void
+    ) async throws {
         guard isInstalled else {
             throw Failure(L10n.text("Move Kontur to Applications and open it from there", "Перемести Kontur в папку «Программы» и открой оттуда"))
         }
@@ -306,13 +384,20 @@ enum NetworkAccess {
             UserDefaults.standard.removeObject(forKey: preferDirectKey)
         }
         var preferDirect = UserDefaults.standard.bool(forKey: preferDirectKey)
-        if !isHelperInstalledForCurrentBuild && allowInteraction && !preferDirect {
-            try await installPrivilegedHelper()
-            preferDirect = false
+        let helperReady = await isHelperReadyForCurrentBuild()
+        if !helperReady && allowInteraction && allowHelperInstall && !preferDirect && !daemonBrokenForBuild {
+            do {
+                try await installPrivilegedHelper()
+                preferDirect = false
+            } catch let error as SystemSOCKS.Failure {
+                throw error
+            } catch {
+                markDaemonBroken()
+            }
         }
         let usedDaemon = try await enableWithFallback(
             tryDaemon: {
-                guard !preferDirect, !daemonBrokenForBuild, isHelperInstalledForCurrentBuild else {
+                guard !preferDirect, !daemonBrokenForBuild, allowHelperInstall || helperReady, isHelperInstalledForCurrentBuild else {
                     throw Failure(L10n.text("The Kontur network service did not respond", "Сетевая служба Kontur не ответила"))
                 }
                 do {
@@ -350,7 +435,7 @@ enum NetworkAccess {
         }
     }
 
-    static func restore(ports: Set<Int> = [], allowInteraction: Bool = false) async throws {
+    static func restore(ports: Set<Int> = [], services: [String] = [], allowInteraction: Bool = false) async throws {
         let mode = activeMode
         if mode == .daemon {
             do {
@@ -359,10 +444,11 @@ enum NetworkAccess {
                 if !restoredViaDaemon && allowInteraction && !ports.isEmpty {
                     try await Task.detached(priority: .userInitiated) {
                         let ownRoutePresent = ports.contains {
-                            SystemSOCKS.isActive(port: $0) || SystemSOCKS.isConfiguredInPreferences(port: $0)
+                            SystemSOCKS.isActive(port: $0)
+                                || SystemSOCKS.isConfiguredInPreferences(port: $0, services: services)
                         }
                         if ownRoutePresent {
-                            try SystemSOCKS.forceResetStaleBackup(ports: ports, allowInteraction: true)
+                            try SystemSOCKS.forceResetStaleBackup(ports: ports, services: services, allowInteraction: true)
                         }
                     }.value
                 }
@@ -370,7 +456,7 @@ enum NetworkAccess {
                 activeMode = .none
                 if allowInteraction && !ports.isEmpty {
                     try await Task.detached(priority: .userInitiated) {
-                        try SystemSOCKS.forceResetStaleBackup(ports: ports, allowInteraction: true)
+                        try SystemSOCKS.forceResetStaleBackup(ports: ports, services: services, allowInteraction: true)
                     }.value
                 } else {
                     throw error
@@ -384,10 +470,11 @@ enum NetworkAccess {
         } else if allowInteraction && !ports.isEmpty {
             try await Task.detached(priority: .userInitiated) {
                 let ownRoutePresent = ports.contains {
-                    SystemSOCKS.isActive(port: $0) || SystemSOCKS.isConfiguredInPreferences(port: $0)
+                    SystemSOCKS.isActive(port: $0)
+                        || SystemSOCKS.isConfiguredInPreferences(port: $0, services: services)
                 }
                 if ownRoutePresent {
-                    try SystemSOCKS.forceResetStaleBackup(ports: ports, allowInteraction: true)
+                    try SystemSOCKS.forceResetStaleBackup(ports: ports, services: services, allowInteraction: true)
                 }
             }.value
             activeMode = .none
@@ -615,7 +702,7 @@ actor NetworkLeaseTransport {
         lease = ActiveLease(id: leaseID, connection: connection, port: port, onDisconnect: disconnectBox)
 
         do {
-            try await callXPC(connection: connection, timeout: .seconds(3)) { proxy, finish in
+            try await callXPC(connection: connection, timeout: .seconds(6)) { proxy, finish in
                 proxy.enable(port) { problem in
                     finish(problem)
                 }
@@ -657,7 +744,7 @@ actor NetworkLeaseTransport {
                     self.inFlightRestore = nil
                 }
             }
-            try await self.callXPC(connection: current.connection, timeout: .seconds(3)) { proxy, finish in
+            try await self.callXPC(connection: current.connection, timeout: .seconds(6)) { proxy, finish in
                 proxy.restore { problem in
                     finish(problem)
                 }

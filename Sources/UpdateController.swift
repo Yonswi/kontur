@@ -14,9 +14,9 @@ final class UpdateController: ObservableObject {
     @Published private(set) var message: String?
 
     private var schedule: Task<Void, Never>?
-    private let handoff: @MainActor (URL) async throws -> Void
+    private let handoff: @MainActor (URL, Bool) async throws -> Void
 
-    init(handoff: @escaping @MainActor (URL) async throws -> Void) {
+    init(handoff: @escaping @MainActor (URL, Bool) async throws -> Void) {
         self.handoff = handoff
     }
 
@@ -68,6 +68,13 @@ final class UpdateController: ObservableObject {
     private func prepare(_ release: UpdateRelease, automatic: Bool = false) async throws {
         guard NetworkAccess.isInstalled else { throw UpdateError.installationRequired }
         let destination = NetworkAccess.installationURL
+        let appsDir = destination.deletingLastPathComponent().path
+        guard FileManager.default.isWritableFile(atPath: appsDir) else {
+            throw AppInstallation.Failure(L10n.text(
+                "No permission to update Applications. Ask an administrator or install Kontur from the DMG.",
+                "Нет прав на запись в папку «Программы». Установи обновление с правами администратора из DMG."
+            ))
+        }
         let publicKey = Bundle.main.object(forInfoDictionaryKey: "KonturUpdatePublicKey") as? String
         let directory = try await Task.detached(priority: .userInitiated) {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("kontur-update-" + UUID().uuidString)
@@ -83,13 +90,19 @@ final class UpdateController: ObservableObject {
                 guard let bundle = Bundle(url: source),
                       bundle.object(forInfoDictionaryKey: "KonturUpdatePublicKey") as? String == publicKey,
                       bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == release.manifest.version,
-                      bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String == String(release.manifest.build),
-                      try AppInstallation.plan(source: source, destination: destination).action == .replace else {
+                      bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String == String(release.manifest.build) else {
+                    throw UpdateError.invalidRelease
+                }
+                let plan = try AppInstallation.plan(source: source, destination: destination)
+                guard plan.action == .replace else {
                     throw UpdateError.invalidRelease
                 }
                 let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/KonturUpdater")
-                try FileManager.default.copyItem(at: helper, to: directory.appendingPathComponent("KonturUpdater"))
-                try Data(release.notes.utf8).write(to: directory.appendingPathComponent("notes"))
+                let stagedHelper = directory.appendingPathComponent("KonturUpdater")
+                try FileManager.default.copyItem(at: helper, to: stagedHelper)
+                AppInstallation.clearQuarantine(at: stagedHelper)
+                try Data(plan.sourceCDHashHex.utf8).write(to: directory.appendingPathComponent("cdhash"), options: .atomic)
+                try Data(release.notes.utf8).write(to: directory.appendingPathComponent("notes"), options: .atomic)
                 return directory
             } catch {
                 try? FileManager.default.removeItem(at: directory)
@@ -105,7 +118,7 @@ final class UpdateController: ObservableObject {
         let previousAttempt = preferences.integer(forKey: Self.attemptedBuildKey)
         preferences.set(max(release.manifest.build, previousAttempt), forKey: Self.attemptedBuildKey)
         do {
-            try await handoff(directory)
+            try await handoff(directory, automatic)
         } catch {
             preferences.set(previousAttempt, forKey: Self.attemptedBuildKey)
             try? FileManager.default.removeItem(at: directory)

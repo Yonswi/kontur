@@ -4,6 +4,13 @@
 
 ## English
 
+### 0.6.16
+
+- Fixed first-run Zapret setup on downloaded DMG builds: Touch ID network service approval now runs immediately before profile selection, strips `com.apple.quarantine` when installing the helper and app bundle, and falls back to Direct Mode if daemon setup fails.
+- Fixed Auto-Repair network service setup so fresh Macs install the helper directly instead of silently closing the menu, without skipping VPN/proxy/port repairs.
+- Hardened security and updates: embedded the network helper SHA-256 into the app binary, verified bundle signatures before elevation, validated `KonturUpdatePublicKey` and `CDHash` in the updater, and prevented update rollback timeouts.
+- Improved reliability across sleep, VPN, and non-primary interfaces, fixed Direct Mode Touch ID retry and UI recovery, added official Telegram Desktop (`org.telegram.desktop`) support, and hardened Telegram key startup checks.
+
 ### 0.6.15
 
 - Reduced disk usage by compacting the bundled Python library and stripping local symbols. Precompiled modules speed up Telegram startup.
@@ -99,6 +106,13 @@
 ---
 
 ## Русский
+
+### 0.6.16
+
+- Исправлен первый запуск Zapret из скачанного DMG: запрос Touch ID для сетевой службы открывается сразу до подбора профилей, при установке снимается `com.apple.quarantine`, а при сбое службы выполняется откат в прямой режим.
+- Исправлена «Починка» на новых Mac: установка сетевой службы запускается напрямую из починки, не закрывает меню впустую и не пропускает исправление прокси, портов и VPN.
+- Усилена безопасность и автообновление: SHA-256 сетевого демона вшит в бинарник Kontur, добавлена проверка подписи бандла перед повышением прав, проверка `KonturUpdatePublicKey` и `CDHash` в апдейтере и защита от ложного отката обновлений.
+- Повышена стабильность при сне, смене сети и работе в прямом режиме, добавлена поддержка официального Telegram Desktop (`org.telegram.desktop`) и строгая проверка ключа Telegram при запуске.
 
 ### 0.6.15
 

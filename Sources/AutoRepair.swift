@@ -35,6 +35,7 @@ struct OrphanProcess: Equatable, Sendable {
 
 enum RepairActionKind: Equatable, Sendable {
     case openInstaller
+    case installNetworkHelper
     case fixComponentPermissions(paths: [String])
     case disconnectNativeVPN(serviceName: String)
     case waitForVPNDisconnect(appName: String?, interface: String)
@@ -698,9 +699,21 @@ enum RepairAnalyzer {
         // 9. Network service / approval blocker
         let daemonFailedByError = snapshot.zapret.failedMessage.map {
             let lowered = $0.lowercased()
-            return lowered.contains("сетевая служба") || lowered.contains("network service") || lowered.contains("авторизац") || lowered.contains("authorization")
+            return lowered.contains("сетевая служба")
+                || lowered.contains("сетевую службу")
+                || lowered.contains("сетевой доступ")
+                || lowered.contains("network service")
+                || lowered.contains("network access")
+                || lowered.contains("авторизац")
+                || lowered.contains("authorization")
         } ?? false
-        let approvalBlocked = snapshot.isInstalled && (snapshot.zapret.waitingForApproval || (snapshot.daemonStatusBlocked && !snapshot.usingDirectMode && (zapretWantsStartOrFailed || daemonFailedByError)))
+        let approvalBlocked = snapshot.isInstalled && (
+            snapshot.zapret.waitingForApproval
+            || (snapshot.daemonStatusBlocked && !snapshot.usingDirectMode && (
+                daemonFailedByError
+                || (snapshot.zapret.requested && !snapshot.zapret.systemRouteReady && snapshot.zapret.state != .running)
+            ))
+        )
         if approvalBlocked {
             checks.append(DiagnosticCheck(
                 id: "service",
@@ -716,7 +729,7 @@ enum RepairAnalyzer {
                 title: L10n.text("Check the network service", "Проверь сетевую службу"),
                 detail: L10n.text("Kontur cannot confirm the background service is available.", "Kontur не удалось подтвердить, что фоновая служба доступна."),
                 proposedFix: L10n.text("Approve the network service and start Zapret", "Разрешить сетевую службу и запустить Zapret"),
-                actions: [.openInstaller],
+                actions: [.installNetworkHelper, .restartEngine(engine: .zapret)],
                 alternative: nil,
                 priority: 9
             ))
@@ -1233,7 +1246,7 @@ final class RepairCoordinator: ObservableObject {
         let loaded = await RepairSystemInspector.networkServiceLoaded()
         let daemonStatusBlocked = NetworkAccess.hasPackagedService
             && (!loaded || NetworkAccess.daemonBrokenForBuild || !NetworkAccess.isHelperInstalledForCurrentBuild)
-        let usingDirectMode = NetworkAccess.prefersDirectMode
+        let usingDirectMode = NetworkAccess.prefersDirectMode || NetworkAccess.activeMode == .direct
 
         async let nativeVPNTask: String? = RepairSystemInspector.detectNativeVPNService(serviceID: vpnRoute?.serviceID)
         async let internetTask: Bool? = includeInternetCheck && !primaryIDs.isEmpty
@@ -1447,17 +1460,6 @@ final class RepairCoordinator: ObservableObject {
             }
             if case .openInstaller = action {
                 let id = beginStep(titleForAction(action))
-                if NetworkAccess.isInstalled, NetworkAccess.isHelperInstalledForCurrentBuild,
-                   !NetworkAccess.prefersDirectMode, !(await RepairSystemInspector.networkServiceLoaded()) {
-                    do {
-                        try await NetworkAccess.installPrivilegedHelper()
-                    } catch {
-                        finishStep(id, status: .failed, detail: error.localizedDescription)
-                        outcome = .stillBlocked(error.localizedDescription)
-                        return
-                    }
-                }
-                guard !Task.isCancelled else { return }
                 openInstaller()
                 finishStep(id, status: .succeeded, detail: L10n.text("Finish Kontur setup to continue", "Заверши настройку Kontur, чтобы продолжить"))
                 hadInteractiveHandoff = true
@@ -1518,12 +1520,17 @@ final class RepairCoordinator: ObservableObject {
         var seenFlushReset = false
         var seenFlushDNS = false
         var seenTGKey = false
+        var seenInstallHelper = false
         var seenPortSwitch = Set<Engine.Kind>()
 
         for action in actions {
             switch action {
             case .openInstaller:
                 return [.openInstaller]
+            case .installNetworkHelper:
+                guard !seenInstallHelper else { continue }
+                seenInstallHelper = true
+                preRestart.append(action)
             case .restartEngine(let engine):
                 if engine == .zapret { restartZapret = true }
                 else { restartTelegram = true }
@@ -1590,6 +1597,32 @@ final class RepairCoordinator: ObservableObject {
             openInstaller()
             return .succeeded(L10n.text("Installer opened", "Открыт установщик"))
 
+        case .installNetworkHelper:
+            guard NetworkAccess.isInstalled else {
+                openInstaller()
+                return .failed(L10n.text("Move Kontur to Applications first", "Сначала перенеси Kontur в «Программы»"))
+            }
+            guard NetworkAccess.hasPackagedService, !NetworkAccess.prefersDirectMode else {
+                return .skipped(L10n.text("Direct mode active", "Используется прямой режим"))
+            }
+            if await NetworkAccess.isHelperReadyForCurrentBuild() {
+                NetworkAccess.resetDaemonFallback()
+                return .succeeded(L10n.text("Network service is ready", "Сетевая служба готова"))
+            }
+            do {
+                try await NetworkAccess.installPrivilegedHelper()
+                zapret?.appendRepairNote(L10n.text("Installed Kontur network service", "Сетевая служба Kontur установлена"))
+                return .succeeded(L10n.text("Network service installed", "Сетевая служба установлена"))
+            } catch is CancellationError {
+                return .failed(L10n.text("Canceled", "Отменено"))
+            } catch let error as SystemSOCKS.Failure {
+                return .failed(error.localizedDescription)
+            } catch {
+                zapret?.appendRepairNote(error.localizedDescription)
+                NetworkAccess.markDaemonUnavailable()
+                return .succeeded(L10n.text("Falling back to Direct Mode (Touch ID)", "Переход в прямой режим (Touch ID)"))
+            }
+
         case .fixComponentPermissions(let paths):
             var failedPaths: [String] = []
             for path in paths {
@@ -1629,12 +1662,13 @@ final class RepairCoordinator: ObservableObject {
             return await waitForVPNRelease(name: appName)
 
         case .resetCorruptedBackup:
-            await zapret?.stopAndWait()
+            await zapret?.stopAndWait(allowNetworkInteraction: true)
             let ownedPorts = Set([zapret.flatMap { Int($0.port) }, zapret?.lastRoutedPort].compactMap { $0 })
+            let routedServices = zapret?.activeRoutedServices ?? []
             do {
                 try await Task.detached(priority: .userInitiated) {
                     SystemSOCKS.resetAuthorization()
-                    try SystemSOCKS.forceResetStaleBackup(ports: ownedPorts, allowInteraction: true)
+                    try SystemSOCKS.forceResetStaleBackup(ports: ownedPorts, services: routedServices, allowInteraction: true)
                 }.value
                 zapret?.appendRepairNote(L10n.text("Cleared corrupted proxy backup", "Очищена повреждённая резервная копия прокси"))
                 return .succeeded(L10n.text("Backup cleaned and route reset", "Запись очищена, маршрут сброшен"))
@@ -1813,7 +1847,7 @@ final class RepairCoordinator: ObservableObject {
         if engine.kind == .zapret && SystemSOCKS.isVPNPrimary() {
             return .failed(L10n.text("VPN is still active", "VPN всё ещё активен"))
         }
-        await engine.stopAndWait(timeout: .seconds(6))
+        await engine.stopAndWait(timeout: .seconds(6), allowNetworkInteraction: engine.kind == .zapret)
         guard !Task.isCancelled else { return .failed(L10n.text("Canceled", "Отменено")) }
         guard !engine.busy else {
             return .failed(engine.state.label)
@@ -1865,6 +1899,7 @@ final class RepairCoordinator: ObservableObject {
     private func titleForAction(_ action: RepairActionKind) -> String {
         switch action {
         case .openInstaller: L10n.text("Set Up Kontur", "Настройка Kontur")
+        case .installNetworkHelper: L10n.text("Set up Kontur network service", "Настройка сетевой службы Kontur")
         case .fixComponentPermissions: L10n.text("Restore component permissions", "Восстановление прав компонентов")
         case .disconnectNativeVPN(let service): L10n.text("Disconnect VPN «\(service)»", "Отключение VPN «\(service)»")
         case .waitForVPNDisconnect(let appName, _):

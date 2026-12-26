@@ -75,6 +75,7 @@ final class Engine: ObservableObject, Identifiable {
     }
     private var healthDelay: Task<Void, Never>?
     private var approvalTask: Task<Void, Never>?
+    private var pendingRestart: Task<Void, Never>?
     private var supervisor: Task<Void, Never>?
     private var process: Process?
     private var control: Pipe?
@@ -143,7 +144,9 @@ final class Engine: ObservableObject, Identifiable {
     }
     #endif
 
-    var busy: Bool { process != nil || supervisor != nil || approvalTask != nil || restoringNetwork }
+    var busy: Bool { process != nil || supervisor != nil || approvalTask != nil || pendingRestart != nil || restoringNetwork }
+    var canRestoreNetwork: Bool { supervisor == nil && !restoringNetwork }
+    var activeRoutedServices: [String] { routedServices }
     var runningPID: pid_t? { process?.isRunning == true ? process?.processIdentifier : nil }
     var issueSignature: String? {
         if waitingForApproval { return "\(id):approval" }
@@ -280,16 +283,31 @@ final class Engine: ObservableObject, Identifiable {
         start(allowNetworkInteraction: true)
     }
 
-    func stopAndWait(timeout: Duration = .seconds(6)) async {
-        stop()
+    func stopAndWait(timeout: Duration = .seconds(6), allowNetworkInteraction: Bool = false) async {
+        stop(allowNetworkInteraction: allowNetworkInteraction)
+        if kind == .zapret && supervisor == nil && process != nil && !restoringNetwork {
+            _ = await restoreNetworkForRepair(allowInteraction: allowNetworkInteraction)
+        }
         let deadline = ContinuousClock.now + timeout
         while busy && !Task.isCancelled && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(50))
         }
     }
 
-    func startFromMenu(approveService: Bool = false, openNetworkSettings: @escaping @MainActor () -> Void) {
-        guard !busy else { return }
+    func startFromMenu(approveService: Bool = false, retryHelper: Bool = true, openNetworkSettings: @escaping @MainActor () -> Void) {
+        if busy {
+            guard approveService && kind == .zapret else { return }
+            pendingRestart?.cancel()
+            pendingRestart = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.pendingRestart = nil }
+                await self.stopAndWait(allowNetworkInteraction: true)
+                guard !Task.isCancelled, self.supervisor == nil, self.process == nil, !self.restoringNetwork else { return }
+                self.pendingRestart = nil
+                self.startFromMenu(approveService: true, retryHelper: retryHelper, openNetworkSettings: openNetworkSettings)
+            }
+            return
+        }
         if kind == .telegram {
             start(openTelegram: true)
             return
@@ -309,12 +327,9 @@ final class Engine: ObservableObject, Identifiable {
             start(allowNetworkInteraction: true)
             return
         }
-        if NetworkAccess.isHelperInstalledForCurrentBuild && !approveService {
+        if retryHelper {
             NetworkAccess.resetDaemonFallback()
-            start()
-            return
         }
-        NetworkAccess.resetDaemonFallback()
         start(allowNetworkInteraction: true)
     }
 
@@ -392,6 +407,33 @@ final class Engine: ObservableObject, Identifiable {
         var nextProfile = kind == .zapret
             ? max(0, min(UserDefaults.standard.integer(forKey: Self.lastProfileKey), ProxyProfile.zapret.count - 1))
             : 0
+        var helperInstallAttempted = false
+        if kind == .zapret && mayAuthorize && savedDirectService == nil
+            && !SystemSOCKS.isVPNPrimary()
+            && NetworkAccess.hasPackagedService && !NetworkAccess.prefersDirectMode
+            && !NetworkAccess.daemonBrokenForBuild {
+            let helperReady = await NetworkAccess.isHelperReadyForCurrentBuild()
+            guard !Task.isCancelled else { return }
+            if !helperReady {
+                helperInstallAttempted = true
+                set(.starting)
+                record(L10n.text("Requesting network service permission…", "Запрос разрешения для сетевой службы…"))
+                do {
+                    try await NetworkAccess.installPrivilegedHelper()
+                    record(L10n.text("Kontur network service installed", "Сетевая служба Kontur установлена"))
+                } catch is CancellationError {
+                    set(.off)
+                    return
+                } catch let error as SystemSOCKS.Failure {
+                    needsNetworkAuthorization = true
+                    set(.failed(error.localizedDescription))
+                    return
+                } catch {
+                    record(error.localizedDescription)
+                    NetworkAccess.markDaemonUnavailable()
+                }
+            }
+        }
         var recovery = RecoveryBudget()
         var retriedHelper = false
         while !Task.isCancelled {
@@ -462,7 +504,11 @@ final class Engine: ObservableObject, Identifiable {
                             throw NetworkAccess.Failure(L10n.text("Local proxy stopped", "Локальный прокси остановлен"))
                         }
                         routedServices = SystemSOCKS.primaryNetworkServiceIDs()
-                        try await NetworkAccess.enable(port: number, allowInteraction: allowInteraction) { [weak self] in
+                        try await NetworkAccess.enable(
+                            port: number,
+                            allowInteraction: allowInteraction,
+                            allowHelperInstall: !helperInstallAttempted
+                        ) { [weak self] in
                             Task { @MainActor in
                                 guard let self, self.routeSession == session else { return }
                                 self.routeSession = nil
@@ -501,7 +547,9 @@ final class Engine: ObservableObject, Identifiable {
                         }
                     }
                 } catch {
-                    needsNetworkAuthorization = error is SystemSOCKS.AuthorizationRequired
+                    let canceledAuth = (error as? SystemSOCKS.Failure)?.errorDescription ==
+                        SystemSOCKS.Failure("Authorization was canceled", "Авторизация отменена").errorDescription
+                    needsNetworkAuthorization = error is SystemSOCKS.AuthorizationRequired || canceledAuth
                     let message = error.localizedDescription
                     if await restoreSystemRoute(activationUncertain: true, allowInteraction: allowRestoreInteraction) {
                         await releasePort()
@@ -844,7 +892,7 @@ final class Engine: ObservableObject, Identifiable {
         }
         let ownedPorts = Set([routePort, lastRoutedPort, Int(port)].compactMap { $0 })
         var problem: String?
-        do { try await NetworkAccess.restore(ports: ownedPorts, allowInteraction: allowInteraction) }
+        do { try await NetworkAccess.restore(ports: ownedPorts, services: routedServices, allowInteraction: allowInteraction) }
         catch {
             if error is SystemSOCKS.AuthorizationRequired {
                 needsNetworkAuthorization = true
@@ -887,6 +935,8 @@ final class Engine: ObservableObject, Identifiable {
 
     func stop(allowNetworkInteraction: Bool = false) {
         if allowNetworkInteraction { allowRestoreInteraction = true }
+        pendingRestart?.cancel()
+        pendingRestart = nil
         approvalTask?.cancel()
         waitingForApproval = false
         supervisor?.cancel()
@@ -899,7 +949,7 @@ final class Engine: ObservableObject, Identifiable {
             || SystemSOCKS.isConfiguredInPreferences(port: portNum, services: routedServices)
             || SystemSOCKS.hasBackup)
         if process == nil {
-            set(.off)
+            set(supervisor != nil ? .stopping : .off)
         } else if kind == .zapret && supervisor != nil {
             set(.stopping)
         } else if kind != .zapret || !routePresent {

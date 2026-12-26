@@ -16,13 +16,14 @@ private final class AuthState: @unchecked Sendable {
         }
     }
 
-    func withAuthorization<T>(allowInteraction: Bool, forceRefresh: Bool, body: (AuthorizationRef) throws -> T) throws -> T {
+    func withAuthorization<T>(allowInteraction: Bool, forceRefresh: Bool, body: (AuthorizationRef) throws -> T) throws -> (result: T, usedCached: Bool) {
         lock.lock()
         defer { lock.unlock() }
         if forceRefresh, let existing = ref {
             AuthorizationFree(existing, [])
             ref = nil
         }
+        let hadCached = ref != nil
         var authorization = ref
         if authorization == nil {
             guard AuthorizationCreate(nil, nil, [], &authorization) == errAuthorizationSuccess else {
@@ -47,7 +48,7 @@ private final class AuthState: @unchecked Sendable {
             throw SystemSOCKS.AuthorizationRequired()
         }
         ref = authorization
-        return try body(authorization)
+        return (try body(authorization), hadCached)
     }
 }
 
@@ -137,6 +138,7 @@ enum SystemSOCKS {
         guard !hasBackup else { throw Failure("Previous network settings have not been restored", "Прежние настройки сети ещё не восстановлены") }
         let services = primaryServices()
         guard let service = services.first else { throw Failure("No active macOS network service", "Нет активной сетевой службы macOS") }
+        var wroteBackup = false
         do {
             try update(service, allowInteraction: allowInteraction) { settings in
                 let otherConflicting = ["HTTPEnable", "HTTPSEnable", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
@@ -155,10 +157,13 @@ enum SystemSOCKS {
                 } else {
                     for key in keys { previous[key] = settings[key] }
                 }
-                defaults.set(["service": service, "port": port, "previous": previous], forKey: backupKey)
-                guard defaults.synchronize() else {
-                    defaults.removeObject(forKey: backupKey)
-                    throw Failure("Could not save previous network settings", "Не удалось сохранить прежние настройки сети")
+                if !wroteBackup {
+                    defaults.set(["service": service, "port": port, "previous": previous], forKey: backupKey)
+                    guard defaults.synchronize() else {
+                        defaults.removeObject(forKey: backupKey)
+                        throw Failure("Could not save previous network settings", "Не удалось сохранить прежние настройки сети")
+                    }
+                    wroteBackup = true
                 }
                 settings[enabled] = 1
                 settings[host] = "127.0.0.1"
@@ -166,8 +171,18 @@ enum SystemSOCKS {
                 return true
             }
         } catch let error as Failure {
+            if wroteBackup && !isConfiguredInPreferences(port: port, services: [service]) {
+                defaults.removeObject(forKey: backupKey)
+                defaults.synchronize()
+            }
             if isVPNPrimary() && error.errorDescription == Failure("Could not find proxy settings for the selected network", "Не найдены настройки прокси выбранной сети").errorDescription {
                 throw Failure("A VPN is active — disconnect it before enabling Zapret", "Активен VPN — отключи его перед запуском Zapret")
+            }
+            throw error
+        } catch {
+            if wroteBackup && !isConfiguredInPreferences(port: port, services: [service]) {
+                defaults.removeObject(forKey: backupKey)
+                defaults.synchronize()
             }
             throw error
         }
@@ -342,7 +357,7 @@ enum SystemSOCKS {
         }
     }
 
-    static func forceResetStaleBackup(ports: Set<Int> = [], allowInteraction: Bool = false) throws {
+    static func forceResetStaleBackup(ports: Set<Int> = [], services: [String] = [], allowInteraction: Bool = false) throws {
         if case .valid = backupStatus {
             do {
                 try restore(allowInteraction: allowInteraction)
@@ -353,7 +368,9 @@ enum SystemSOCKS {
             }
         }
         if !ports.isEmpty {
-            for service in primaryNetworkServiceIDs() {
+            var seen = Set<String>()
+            let targets = (primaryNetworkServiceIDs() + services).filter { !$0.isEmpty && seen.insert($0).inserted }
+            for service in targets {
                 try update(service, allowRemovedService: true, allowInteraction: allowInteraction) { settings in
                     guard (settings[enabled] as? NSNumber)?.boolValue == true,
                           settings[host] as? String == "127.0.0.1",
@@ -406,6 +423,7 @@ enum SystemSOCKS {
                                retryApply: () -> Bool = { false },
                                change: (inout [String: Any]) throws -> Bool) throws {
         var forceRefresh = false
+        var retryWithInteraction = false
         for attempt in 0..<2 {
             let needsRetry: Bool
             if geteuid() == 0 {
@@ -418,8 +436,9 @@ enum SystemSOCKS {
                     change: change
                 )
             } else {
-                needsRetry = try authState.withAuthorization(allowInteraction: allowInteraction && attempt == 0,
-                                                             forceRefresh: forceRefresh) { auth in
+                let canInteract = attempt == 0 ? allowInteraction : (allowInteraction && retryWithInteraction)
+                let outcome = try authState.withAuthorization(allowInteraction: canInteract,
+                                                              forceRefresh: forceRefresh) { auth in
                     try applyPreferencesUpdate(
                         SCPreferencesCreateWithAuthorization(nil, "Kontur" as CFString, nil, auth),
                         serviceID: serviceID,
@@ -429,6 +448,8 @@ enum SystemSOCKS {
                         change: change
                     )
                 }
+                needsRetry = outcome.result
+                retryWithInteraction = outcome.usedCached
             }
             if needsRetry {
                 forceRefresh = true
