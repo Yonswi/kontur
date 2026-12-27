@@ -142,9 +142,19 @@ final class Engine: ObservableObject, Identifiable {
         requested = true
         updateVPNState(active)
     }
+
+    func startWaitingSupervisorForTest() {
+        guard supervisor == nil, process == nil else { return }
+        handleSystemSleep()
+        simulateRequestedVPNTransition(true)
+        supervisor = Task { [weak self] in
+            await self?.supervise(openTelegram: false, allowNetworkInteraction: false)
+        }
+    }
     #endif
 
-    var busy: Bool { process != nil || supervisor != nil || approvalTask != nil || pendingRestart != nil || restoringNetwork }
+    private var engineBusy: Bool { process != nil || supervisor != nil || approvalTask != nil || restoringNetwork }
+    var busy: Bool { engineBusy || pendingRestart != nil }
     var canRestoreNetwork: Bool { supervisor == nil && !restoringNetwork }
     var activeRoutedServices: [String] { routedServices }
     var runningPID: pid_t? { process?.isRunning == true ? process?.processIdentifier : nil }
@@ -285,11 +295,15 @@ final class Engine: ObservableObject, Identifiable {
 
     func stopAndWait(timeout: Duration = .seconds(6), allowNetworkInteraction: Bool = false) async {
         stop(allowNetworkInteraction: allowNetworkInteraction)
+        await waitForStop(timeout: timeout, allowNetworkInteraction: allowNetworkInteraction)
+    }
+
+    private func waitForStop(timeout: Duration, allowNetworkInteraction: Bool) async {
         if kind == .zapret && supervisor == nil && process != nil && !restoringNetwork {
             _ = await restoreNetworkForRepair(allowInteraction: allowNetworkInteraction)
         }
         let deadline = ContinuousClock.now + timeout
-        while busy && !Task.isCancelled && ContinuousClock.now < deadline {
+        while engineBusy && !Task.isCancelled && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(50))
         }
     }
@@ -297,13 +311,15 @@ final class Engine: ObservableObject, Identifiable {
     func startFromMenu(approveService: Bool = false, retryHelper: Bool = true, openNetworkSettings: @escaping @MainActor () -> Void) {
         if busy {
             guard approveService && kind == .zapret else { return }
-            pendingRestart?.cancel()
+            // Stop before scheduling the restart. stop() cancels any older restart.
+            stop(allowNetworkInteraction: true)
             pendingRestart = Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.pendingRestart = nil }
-                await self.stopAndWait(allowNetworkInteraction: true)
-                guard !Task.isCancelled, self.supervisor == nil, self.process == nil, !self.restoringNetwork else { return }
+                guard !Task.isCancelled else { return }
+                await self.waitForStop(timeout: .seconds(6), allowNetworkInteraction: true)
+                guard !Task.isCancelled else { return }
                 self.pendingRestart = nil
+                guard !self.engineBusy else { return }
                 self.startFromMenu(approveService: true, retryHelper: retryHelper, openNetworkSettings: openNetworkSettings)
             }
             return
@@ -365,10 +381,14 @@ final class Engine: ObservableObject, Identifiable {
     }
 
     private var savedDirectService: String? {
+        #if AUTO_REPAIR_TEST
+        return nil // Tests must never take ownership of an existing system route.
+        #else
         guard kind == .zapret, case .valid(let service, let saved) = SystemSOCKS.backupStatus,
               saved == Int(port), SystemSOCKS.isConfiguredInPreferences(port: saved, services: [service])
         else { return nil }
         return service
+        #endif
     }
 
     private var canKeepMonitoring: Bool {
@@ -392,6 +412,11 @@ final class Engine: ObservableObject, Identifiable {
                 } else {
                     stopProcess()
                 }
+                // No child means no termination callback to complete a stop.
+                if process == nil && state == .stopping { set(.off) }
+            } else if state == .stopping {
+                set(.failed(L10n.text("The system proxy route has not been restored",
+                                      "Настройки системного прокси ещё не восстановлены")))
             }
             allowRestoreInteraction = false
             pendingWake = false

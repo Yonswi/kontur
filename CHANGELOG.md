@@ -4,6 +4,11 @@
 
 ## English
 
+### 0.6.17
+
+- Fixed Zapret getting stuck on “Stopping” when disconnected from a VPN while waiting for the network.
+- Fixed a cancelled restart when requesting network access from Repair.
+
 ### 0.6.16
 
 - Fixed first-run Zapret setup on downloaded DMG builds: Touch ID network service approval now runs immediately before profile selection, strips `com.apple.quarantine` when installing the helper and app bundle, and falls back to Direct Mode if daemon setup fails.
@@ -106,6 +111,11 @@
 ---
 
 ## Русский
+
+### 0.6.17
+
+- Исправили зависание Zapret на «Остановке» при отключении VPN во время ожидания сети.
+- Исправили повторный запуск Zapret при настройке сетевого доступа из «Починки».
 
 ### 0.6.16
 

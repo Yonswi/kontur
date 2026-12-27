@@ -6,6 +6,7 @@ struct AutoRepairTests {
     static func main() async throws {
         verifyRecoveryBudget()
         verifyWakeIntent()
+        await verifyStopWhileWaitingWithoutProcess()
         verifyHealthyScenario()
         verifyInstallationAndComponents()
         verifyNetworkAndVPNScenarios()
@@ -56,6 +57,35 @@ struct AutoRepairTests {
         engine.stop()
         engine.handleSystemWake()
         precondition(!engine.requested && !engine.busy)
+    }
+
+    @MainActor private static func verifyStopWhileWaitingWithoutProcess() async {
+        let path = URL(fileURLWithPath: "/nonexistent")
+        let engine = Engine(.zapret, resources: path, launcher: path)
+        engine.startWaitingSupervisorForTest()
+        for _ in 0..<40 where !engine.waitingForNetwork {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        precondition(engine.waitingForNetwork && engine.busy && engine.runningPID == nil)
+        engine.simulateRequestedVPNTransition(false)
+        await engine.stopAndWait(timeout: .seconds(3))
+        precondition(!engine.busy && !engine.requested, "Supervisor did not stop cleanly")
+        precondition(engine.state == .off, "Engine stayed stuck in \(engine.state) after stopping without a child process")
+        if !SystemSOCKS.isVPNPrimary() && !NetworkAccess.isInstalled {
+            // A test executable must reach the installation prompt, never install a helper.
+            var offeredSetup = false
+            engine.startWaitingSupervisorForTest()
+            engine.startFromMenu(approveService: true) { offeredSetup = true }
+            for _ in 0..<60 where engine.busy {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            precondition(offeredSetup && !engine.busy, "Repair cancelled its own restart")
+            engine.startWaitingSupervisorForTest()
+            engine.startFromMenu(approveService: true) { preconditionFailure("Cancelled restart ran") }
+            await engine.stopAndWait()
+            precondition(!engine.busy && engine.state == .off)
+        }
+        print("Stop while waiting for network/VPN transitions cleanly to .off")
     }
 
     private static func verifyHealthyScenario() {
